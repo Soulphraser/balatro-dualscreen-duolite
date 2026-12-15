@@ -3,6 +3,12 @@ LOVE_JNI_DIR := $(call my-dir)
 ifeq ($(OS),Windows_NT)
     SHELL_EXECUTOR := powershell -executionpolicy unrestricted
     SCRIPT_EXTENSION := ps1
+    # Windows caps a command line at 32 KiB and liblove's link line is far
+    # longer. Application.mk asks for short commands (response files) for
+    # exactly this reason, but the Android Gradle Plugin passes
+    # LOCAL_SHORT_COMMANDS=false on the command line, which beats any plain
+    # makefile assignment -- only `override` can win against it.
+    override LOCAL_SHORT_COMMANDS := true
 else
     SHELL_EXECUTOR := sh
     SCRIPT_EXTENSION := sh

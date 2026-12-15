@@ -74,3 +74,8 @@ android/local.properties
 *.sln
 .temp_*
 logcat*.txt
+
+# love-android's prebuilt LuaJIT (official binaries from love2d/love-android
+# 11.5a). Required by love/src/jni/LuaJIT-2.1/Android.mk; the *.a rule above
+# would otherwise drop them and the NDK build fails on a fresh checkout.
+!android/love/src/jni/LuaJIT-2.1/android/*/libluajit.a
