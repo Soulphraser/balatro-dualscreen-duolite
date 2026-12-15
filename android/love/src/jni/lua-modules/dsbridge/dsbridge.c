@@ -111,6 +111,38 @@ static void ds_ctx_release(ds_ctx *c) {
  * could not be reached, so Lua can fall back to single-screen behaviour rather
  * than assuming the push landed.
  */
+
+/*
+ * jmethodID cache.
+ *
+ * Unlike JNIEnv and local references (above), a jmethodID is NOT a reference:
+ * it stays valid on any thread for as long as its class is loaded, and the
+ * activity class lives as long as the process. Resolving it by name on every
+ * call was a string lookup per bridge call -- several per frame once the panel
+ * pushes continuously (poll, push_pixels2, frameReady, panel_size) -- for an
+ * answer that never changes. Each call site caches its own ID.
+ */
+static jmethodID ds_mid(ds_ctx *c, jmethodID *cache,
+                        const char *name, const char *sig) {
+    if (*cache == NULL) {
+        *cache = (*c->env)->GetStaticMethodID(c->env, c->clazz, name, sig);
+        if (*cache == NULL) {
+            (*c->env)->ExceptionClear(c->env);
+        }
+    }
+    return *cache;
+}
+
+static jmethodID s_mid_pushSnapshotFromNative = NULL;
+static jmethodID s_mid_pollEventFromNative = NULL;
+static jmethodID s_mid_isCompanionShowingFromNative = NULL;
+static jmethodID s_mid_pushFrameFromNative = NULL;
+static jmethodID s_mid_acquireFrameBufferFromNative = NULL;
+static jmethodID s_mid_frameReadyFromNative = NULL;
+static jmethodID s_mid_getCompanionSizeFromNative = NULL;
+static jmethodID s_mid_setLedsFromNative = NULL;
+
+
 static int l_push(lua_State *L) {
     size_t len = 0;
     const char *payload = luaL_checklstring(L, 1, &len);
@@ -122,8 +154,7 @@ static int l_push(lua_State *L) {
     }
 
     int ok = 0;
-    jmethodID mid = (*c.env)->GetStaticMethodID(
-            c.env, c.clazz, "pushSnapshotFromNative", "(Ljava/lang/String;)V");
+    jmethodID mid = (ds_mid(&c, &s_mid_pushSnapshotFromNative, "pushSnapshotFromNative", "(Ljava/lang/String;)V"));
     if (mid == NULL) {
         (*c.env)->ExceptionClear(c.env);
         LOGW("dsbridge: pushSnapshotFromNative not found");
@@ -160,8 +191,7 @@ static int l_poll(lua_State *L) {
     }
 
     int pushed = 0;
-    jmethodID mid = (*c.env)->GetStaticMethodID(
-            c.env, c.clazz, "pollEventFromNative", "()Ljava/lang/String;");
+    jmethodID mid = (ds_mid(&c, &s_mid_pollEventFromNative, "pollEventFromNative", "()Ljava/lang/String;"));
     if (mid == NULL) {
         (*c.env)->ExceptionClear(c.env);
         LOGW("dsbridge: pollEventFromNative not found");
@@ -200,8 +230,7 @@ static int l_available(lua_State *L) {
         return 1;
     }
 
-    jmethodID mid = (*c.env)->GetStaticMethodID(
-            c.env, c.clazz, "isCompanionShowingFromNative", "()Z");
+    jmethodID mid = (ds_mid(&c, &s_mid_isCompanionShowingFromNative, "isCompanionShowingFromNative", "()Z"));
     int showing = 0;
     if (mid == NULL) {
         (*c.env)->ExceptionClear(c.env);
@@ -239,8 +268,7 @@ static int l_push_pixels(lua_State *L) {
     }
 
     int ok = 0;
-    jmethodID mid = (*c.env)->GetStaticMethodID(
-            c.env, c.clazz, "pushFrameFromNative", "([BII)V");
+    jmethodID mid = (ds_mid(&c, &s_mid_pushFrameFromNative, "pushFrameFromNative", "([BII)V"));
     if (mid == NULL) {
         (*c.env)->ExceptionClear(c.env);
         LOGW("dsbridge: pushFrameFromNative not found");
@@ -307,9 +335,7 @@ static int l_push_pixels2(lua_State *L) {
 
     /* (Re)acquire the shared buffer when the panel size changes. */
     if (g_frame_buf == NULL || g_frame_w != w || g_frame_h != h) {
-        jmethodID acq = (*c.env)->GetStaticMethodID(
-                c.env, c.clazz, "acquireFrameBufferFromNative",
-                "(II)Ljava/nio/ByteBuffer;");
+        jmethodID acq = (ds_mid(&c, &s_mid_acquireFrameBufferFromNative, "acquireFrameBufferFromNative", "(II)Ljava/nio/ByteBuffer;"));
         if (acq == NULL) {
             (*c.env)->ExceptionClear(c.env);
             LOGW("dsbridge: acquireFrameBufferFromNative not found");
@@ -351,8 +377,7 @@ static int l_push_pixels2(lua_State *L) {
             memcpy(g_frame_addr, px, n);
             (*c.env)->MonitorExit(c.env, g_frame_buf);
 
-            jmethodID ready = (*c.env)->GetStaticMethodID(
-                    c.env, c.clazz, "frameReadyFromNative", "(II)V");
+            jmethodID ready = (ds_mid(&c, &s_mid_frameReadyFromNative, "frameReadyFromNative", "(II)V"));
             if (ready != NULL) {
                 (*c.env)->CallStaticVoidMethod(c.env, c.clazz, ready, w, h);
                 ok = 1;
@@ -375,8 +400,7 @@ static int l_panel_size(lua_State *L) {
         return 1;
     }
     int pushed = 0;
-    jmethodID mid = (*c.env)->GetStaticMethodID(
-            c.env, c.clazz, "getCompanionSizeFromNative", "()Ljava/lang/String;");
+    jmethodID mid = (ds_mid(&c, &s_mid_getCompanionSizeFromNative, "getCompanionSizeFromNative", "()Ljava/lang/String;"));
     if (mid == NULL) {
         (*c.env)->ExceptionClear(c.env);
     } else {
@@ -414,8 +438,7 @@ static int l_set_leds(lua_State *L) {
     }
 
     int ok = 0;
-    jmethodID mid = (*c.env)->GetStaticMethodID(
-            c.env, c.clazz, "setLedsFromNative", "(III)V");
+    jmethodID mid = (ds_mid(&c, &s_mid_setLedsFromNative, "setLedsFromNative", "(III)V"));
     if (mid == NULL) {
         (*c.env)->ExceptionClear(c.env);
         LOGW("dsbridge: setLedsFromNative not found");
@@ -428,7 +451,33 @@ static int l_set_leds(lua_State *L) {
     return 1;
 }
 
+/*
+ * dsbridge.leds_available() -> boolean
+ *
+ * Whether the vendor LED service exists on this device. Lua asks once and
+ * skips its frame sampler entirely when the answer is no.
+ */
+static jmethodID s_mid_ledsAvailableFromNative = NULL;
+
+static int l_leds_available(lua_State *L) {
+    ds_ctx c;
+    if (!ds_ctx_acquire(&c)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    int yes = 0;
+    jmethodID mid = ds_mid(&c, &s_mid_ledsAvailableFromNative,
+                           "ledsAvailableFromNative", "()Z");
+    if (mid != NULL) {
+        yes = (*c.env)->CallStaticBooleanMethod(c.env, c.clazz, mid) ? 1 : 0;
+    }
+    ds_ctx_release(&c);
+    lua_pushboolean(L, yes);
+    return 1;
+}
+
 static const luaL_Reg dsbridge_lib[] = {
+    { "leds_available", l_leds_available },
     { "panel_size", l_panel_size },
     { "push_pixels", l_push_pixels },
     { "push_pixels2", l_push_pixels2 },

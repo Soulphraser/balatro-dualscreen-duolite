@@ -41,20 +41,29 @@ render.canvas_h = 0
 --- canvas would be 5.3x the pixels and 5.3x the cost -- silently.
 --- See ADR 0001's amendment.
 -- Second cached canvas, for the optional CRT pass over the panel.
-local crt_canvas, crt_w, crt_h = nil, 0, 0
+local crt_slots = {}
 
-function render.get_crt_canvas(w, h)
-    if crt_canvas and crt_w == w and crt_h == h then
-        return crt_canvas
+function render.get_crt_canvas(w, h, i)
+    i = i or 1
+    local s = crt_slots[i]
+    if s and s.w == w and s.h == h then
+        return s.c
     end
-    if crt_canvas then
-        crt_canvas:release()
-        crt_canvas = nil
+    if s and s.c then
+        s.c:release()
     end
+    crt_slots[i] = nil
     local ok, c = pcall(love.graphics.newCanvas, w, h, { dpiscale = 1 })
     if not ok or not c then return nil end
-    crt_canvas, crt_w, crt_h = c, w, h
+    crt_slots[i] = { c = c, w = w, h = h }
     return c
+end
+
+function render.release_crt()
+    for i, s in pairs(crt_slots) do
+        if s.c then s.c:release() end
+        crt_slots[i] = nil
+    end
 end
 
 --- Apply the game's own CRT shader to the panel canvas, mirroring the uniform
@@ -66,16 +75,20 @@ end
 --- (vanilla uses its own canvas height), and the "mouse" position -- which
 --- the shader uses for a subtle hover warp -- is pinned to the panel centre,
 --- since the player's cursor has no meaning on this screen.
-function render.apply_crt(canvas, w, h)
+function render.apply_crt(canvas, w, h, slot)
     local settings = require("dualscreen.settings")
-    if not settings.crt2() then return nil end
+    if not settings.crt2() then
+        -- Off (the default, and forced off in Lite mode): give the VRAM back.
+        if next(crt_slots) then render.release_crt() end
+        return nil
+    end
     local crt = G and G.SETTINGS and G.SETTINGS.GRAPHICS
                 and G.SETTINGS.GRAPHICS.crt or 0
     if crt <= 0 then return nil end
     local shader = G.SHADERS and G.SHADERS["CRT"]
     if not shader then return nil end
 
-    local out = render.get_crt_canvas(w, h)
+    local out = render.get_crt_canvas(w, h, slot)
     if not out then return nil end
 
     -- Edge-smear guard: inside the feather band the shader samples with
@@ -123,23 +136,49 @@ function render.apply_crt(canvas, w, h)
     return out
 end
 
-function render.get_canvas(w, h)
-    if render.canvas and render.canvas_w == w and render.canvas_h == h then
-        return render.canvas
+-- Two slots, so the panel can be PIPELINED: frame N renders into one slot
+-- while the slot rendered in frame N-1 is read back. newImageData() is a
+-- synchronous glReadPixels; reading a canvas that was drawn earlier in the
+-- SAME frame makes the CPU wait for the GPU to finish everything queued so
+-- far -- the whole top screen included. On the Thor's Adreno 740 that wait was
+-- ~1 ms. On an Adreno 610 it is most of the frame, and it serialises CPU and
+-- GPU completely. Reading last frame's slot instead finds the GPU long done
+-- with it, at the cost of one frame (16.6 ms) of latency on the panel.
+local slots = {}
+
+--- Get (or lazily create) slot `i`'s canvas at w x h PIXELS.
+function render.get_canvas(w, h, i)
+    i = i or 1
+    local s = slots[i]
+    if s and s.w == w and s.h == h then
+        return s.c
     end
-    if render.canvas then
-        render.canvas:release()
-        render.canvas = nil
+    if s and s.c then
+        s.c:release()
     end
+    slots[i] = nil
     local ok, c = pcall(love.graphics.newCanvas, w, h, { dpiscale = 1 })
     if not ok or not c then
         DS.log("render: newCanvas failed: " .. tostring(c))
         return nil
     end
-    render.canvas = c
-    render.canvas_w, render.canvas_h = w, h
-    DS.log(("render: canvas %dx%d"):format(w, h))
+    slots[i] = { c = c, w = w, h = h }
+    if i == 1 then
+        render.canvas, render.canvas_w, render.canvas_h = c, w, h
+    end
+    DS.log(("render: canvas[%d] %dx%d"):format(i, w, h))
     return c
+end
+
+--- Free every panel canvas (both slots and the CRT targets). Called when the
+--- panel goes away so its VRAM is not held for a screen that is not there.
+function render.release_all()
+    for i, s in pairs(slots) do
+        if s.c then s.c:release() end
+        slots[i] = nil
+    end
+    render.release_crt()
+    render.canvas, render.canvas_w, render.canvas_h = nil, 0, 0
 end
 
 --- Region to show when the hand is not live (menu, blind select, shop...).
@@ -273,6 +312,126 @@ local function draw_obj(obj)
     love.graphics.pop()
 end
 
+-- The draw context handed to sections.draw. Built ONCE: it used to be a
+-- fresh table plus five fresh closures every panel frame -- at 60 Hz that is
+-- a steady stream of garbage for LuaJIT's collector, on a device whose CPU
+-- has the least slack for collecting it. The functions read the per-pass
+-- scale from cur_S, which render.draw sets before every pass.
+local cur_S = 1
+local ctx = {}
+
+local function safe_draw(obj)
+    local ok, err = pcall(draw_obj, obj)
+    if not ok then
+        DS.log("draw failed: " .. tostring(err))
+    end
+end
+
+function ctx.draw(obj, dy)
+    if not obj then return end
+    if dy and dy ~= 0 then
+        love.graphics.push()
+        love.graphics.translate(0, dy * cur_S)
+        DS.hash_dy = dy
+        safe_draw(obj)
+        DS.hash_dy = 0
+        love.graphics.pop()
+    else
+        safe_draw(obj)
+    end
+end
+
+
+--- Draw `obj` shifted by (dx, dy) tiles, recording the shift for the hash.
+---
+--- Used to place a HUD element into a corner of the panel without moving
+--- the object itself. Moving it for real is not an option: these are nodes
+--- inside the HUD's layout, and nudging a
+--- laid-out element by its role offset moves the element and leaves its
+--- children behind.
+function ctx.draw_offset(obj, dx, dy, sc, ax, ay)
+    if not obj then return end
+    love.graphics.push()
+    love.graphics.translate(dx * cur_S, dy * cur_S)
+    -- Optional uniform scale about the room-space anchor (ax, ay) -- the
+    -- corner the caller aligned, so it stays put while the box shrinks
+    -- away from it.
+    if sc and sc ~= 1 and ax then
+        local px = (G.ROOM.T.x + ax) * cur_S
+        local py = (G.ROOM.T.y + ay) * cur_S
+        love.graphics.translate(px, py)
+        love.graphics.scale(sc, sc)
+        love.graphics.translate(-px, -py)
+    end
+    DS.hash_dx, DS.hash_dy = dx, dy
+    if sc and sc ~= 1 and ax then
+        -- The hash inversion undoes the scale about (cx, cy) BEFORE
+        -- subtracting the offset; for that order to invert
+        -- translate-then-scale exactly, the recorded centre must be the
+        -- anchor in POST-translate coordinates: cx = ax + dx.
+        DS.hash_s, DS.hash_cx, DS.hash_cy = sc, ax + dx, ay + dy
+    end
+    safe_draw(obj)
+    DS.hash_dx, DS.hash_dy = 0, 0
+    DS.hash_s, DS.hash_cx, DS.hash_cy = 1, 0, 0
+    love.graphics.pop()
+end
+
+--- Draw a UIElement subtree. UIElement:draw is empty -- a UIBox renders its
+--- tree with draw_self + draw_children (ui.lua:293), so do the same.
+local function draw_uie_inner(e)
+    if e.translate_container then e:translate_container() end
+    if e.draw_self then e:draw_self() end
+    if e.draw_children then e:draw_children() end
+end
+
+function ctx.draw_uie(e, dx, dy, sc)
+    if not e then return end
+    love.graphics.push()
+    love.graphics.translate((dx or 0) * cur_S, (dy or 0) * cur_S)
+    -- Optional uniform scale about the element's own top-left, so the
+    -- anchor the caller positioned stays put and the box shrinks away
+    -- from it. Recorded in the hit hash like every draw-time transform.
+    local cx, cy = e.T.x, e.T.y
+    if sc and sc ~= 1 then
+        local ax = (G.ROOM.T.x + cx) * cur_S
+        local ay = (G.ROOM.T.y + cy) * cur_S
+        love.graphics.translate(ax, ay)
+        love.graphics.scale(sc, sc)
+        love.graphics.translate(-ax, -ay)
+    end
+    DS.hash_dx, DS.hash_dy = dx or 0, dy or 0
+    DS.hash_s, DS.hash_cx, DS.hash_cy = sc or 1, cx + (dx or 0), cy + (dy or 0)
+    local ok, err = pcall(draw_uie_inner, e)
+    if not ok then DS.log("draw_uie failed: " .. tostring(err)) end
+    DS.hash_dx, DS.hash_dy = 0, 0
+    DS.hash_s, DS.hash_cx, DS.hash_cy = 1, 0, 0
+    love.graphics.pop()
+end
+
+--- Draw `obj` scaled by `sc` about the tile-space point (cx, cy).
+---
+--- Lets a section size one element independently of the rest of its UIBox
+--- -- the booster pack scales its cards to the number on offer while its
+--- "Choose N" row stays a fixed size. The scale is recorded in the hit hash
+--- so collision follows it; see DS.hash_s.
+function ctx.draw_scaled(obj, sc, cx, cy)
+    if not obj then return end
+    if not sc or sc == 1 then return ctx.draw(obj, 0) end
+    love.graphics.push()
+    -- Scale about (cx, cy), expressed in the room-relative tile space this
+    -- pass is already drawing in.
+    local ax, ay = (G.ROOM.T.x + cx) * cur_S, (G.ROOM.T.y + cy) * cur_S
+    love.graphics.translate(ax, ay)
+    love.graphics.scale(sc, sc)
+    love.graphics.translate(-ax, -ay)
+    DS.hash_s, DS.hash_cx, DS.hash_cy = sc, cx, cy
+    safe_draw(obj)
+    DS.hash_s, DS.hash_cx, DS.hash_cy = 1, 0, 0
+    love.graphics.pop()
+end
+
+
 --- Render the hand region into `canvas`. Returns true if anything was drawn.
 function render.draw(canvas, w, h)
     -- Screen 2 always shows the same animated background as screen 1,
@@ -367,6 +526,16 @@ function render.draw(canvas, w, h)
     -- its own transform on the stack; without this our scale composes with
     -- whatever it left behind.
     love.graphics.origin()
+    -- Internal render scale. Everything below is laid out in PANEL pixels
+    -- (w x h, the view's real size -- what touches and card rects are in);
+    -- the canvas may be smaller (Lower screen resolution < 100%), and Java
+    -- upscales it to the view. Scaling by the exact pixel ratio, rather than
+    -- the nominal 0.75, keeps a rounded canvas size from drifting the image
+    -- against the touch mapping.
+    local cw, ch = canvas:getPixelDimensions()
+    if cw ~= w or ch ~= h then
+        love.graphics.scale(cw / w, ch / h)
+    end
     love.graphics.translate(slack_x, slack_y)
     love.graphics.scale(k, k)
     love.graphics.translate(-ox, -oy)
@@ -395,120 +564,11 @@ function render.draw(canvas, w, h)
     -- push and its pop, leaving the graphics transform stack unbalanced, and
     -- the game died on the next frame instead. A failure here must cost one
     -- object, not the run.
-    local ctx = {}
-
-    local function safe_draw(obj)
-        local ok, err = pcall(draw_obj, obj)
-        if not ok then
-            DS.log("draw failed: " .. tostring(err))
-        end
-    end
-
-    function ctx.draw(obj, dy)
-        if not obj then return end
-        if dy and dy ~= 0 then
-            love.graphics.push()
-            love.graphics.translate(0, dy * S)
-            DS.hash_dy = dy
-            safe_draw(obj)
-            DS.hash_dy = 0
-            love.graphics.pop()
-        else
-            safe_draw(obj)
-        end
-    end
-
     -- The region and scale this pass is drawing at, so a section can place
     -- something relative to the panel rather than to the room.
+    cur_S = S
     ctx.r = r
     ctx.S = S
-
-    --- Draw `obj` shifted by (dx, dy) tiles, recording the shift for the hash.
-    ---
-    --- Used to place a HUD element into a corner of the panel without moving
-    --- the object itself. Moving it for real is not an option: these are nodes
-    --- inside the HUD's layout, and nudging a
-    --- laid-out element by its role offset moves the element and leaves its
-    --- children behind.
-    function ctx.draw_offset(obj, dx, dy, sc, ax, ay)
-        if not obj then return end
-        love.graphics.push()
-        love.graphics.translate(dx * S, dy * S)
-        -- Optional uniform scale about the room-space anchor (ax, ay) -- the
-        -- corner the caller aligned, so it stays put while the box shrinks
-        -- away from it.
-        if sc and sc ~= 1 and ax then
-            local px = (G.ROOM.T.x + ax) * S
-            local py = (G.ROOM.T.y + ay) * S
-            love.graphics.translate(px, py)
-            love.graphics.scale(sc, sc)
-            love.graphics.translate(-px, -py)
-        end
-        DS.hash_dx, DS.hash_dy = dx, dy
-        if sc and sc ~= 1 and ax then
-            -- The hash inversion undoes the scale about (cx, cy) BEFORE
-            -- subtracting the offset; for that order to invert
-            -- translate-then-scale exactly, the recorded centre must be the
-            -- anchor in POST-translate coordinates: cx = ax + dx.
-            DS.hash_s, DS.hash_cx, DS.hash_cy = sc, ax + dx, ay + dy
-        end
-        safe_draw(obj)
-        DS.hash_dx, DS.hash_dy = 0, 0
-        DS.hash_s, DS.hash_cx, DS.hash_cy = 1, 0, 0
-        love.graphics.pop()
-    end
-
-    --- Draw a UIElement subtree. UIElement:draw is empty -- a UIBox renders its
-    --- tree with draw_self + draw_children (ui.lua:293), so do the same.
-    function ctx.draw_uie(e, dx, dy, sc)
-        if not e then return end
-        love.graphics.push()
-        love.graphics.translate((dx or 0) * S, (dy or 0) * S)
-        -- Optional uniform scale about the element's own top-left, so the
-        -- anchor the caller positioned stays put and the box shrinks away
-        -- from it. Recorded in the hit hash like every draw-time transform.
-        local cx, cy = e.T.x, e.T.y
-        if sc and sc ~= 1 then
-            local ax = (G.ROOM.T.x + cx) * S
-            local ay = (G.ROOM.T.y + cy) * S
-            love.graphics.translate(ax, ay)
-            love.graphics.scale(sc, sc)
-            love.graphics.translate(-ax, -ay)
-        end
-        DS.hash_dx, DS.hash_dy = dx or 0, dy or 0
-        DS.hash_s, DS.hash_cx, DS.hash_cy = sc or 1, cx + (dx or 0), cy + (dy or 0)
-        local ok, err = pcall(function()
-            if e.translate_container then e:translate_container() end
-            if e.draw_self then e:draw_self() end
-            if e.draw_children then e:draw_children() end
-        end)
-        if not ok then DS.log("draw_uie failed: " .. tostring(err)) end
-        DS.hash_dx, DS.hash_dy = 0, 0
-        DS.hash_s, DS.hash_cx, DS.hash_cy = 1, 0, 0
-        love.graphics.pop()
-    end
-
-    --- Draw `obj` scaled by `sc` about the tile-space point (cx, cy).
-    ---
-    --- Lets a section size one element independently of the rest of its UIBox
-    --- -- the booster pack scales its cards to the number on offer while its
-    --- "Choose N" row stays a fixed size. The scale is recorded in the hit hash
-    --- so collision follows it; see DS.hash_s.
-    function ctx.draw_scaled(obj, sc, cx, cy)
-        if not obj then return end
-        if not sc or sc == 1 then return ctx.draw(obj, 0) end
-        love.graphics.push()
-        -- Scale about (cx, cy), expressed in the room-relative tile space this
-        -- pass is already drawing in.
-        local ax, ay = (G.ROOM.T.x + cx) * S, (G.ROOM.T.y + cy) * S
-        love.graphics.translate(ax, ay)
-        love.graphics.scale(sc, sc)
-        love.graphics.translate(-ax, -ay)
-        DS.hash_s, DS.hash_cx, DS.hash_cy = sc, cx, cy
-        safe_draw(obj)
-        DS.hash_s, DS.hash_cx, DS.hash_cy = 1, 0, 0
-        love.graphics.pop()
-    end
 
     sections.draw(ctx)
 
@@ -595,9 +655,14 @@ end
 --- Map a point in canvas pixels back to a card index, for hit testing.
 --- Screen 2 sends taps in its own pixel space, so the rects we publish in the
 --- snapshot must be in that same space.
+-- Reused across ticks: card_rects runs every update while the panel is up.
+-- The result is consumed immediately by snapshot.build and never kept.
+local rects_out = {}
+
 function render.card_rects(w, h)
+    local out = rects_out
+    for i = #out, 1, -1 do out[i] = nil end
     local r = render.active_region(w, h)
-    local out = {}
     if not r or not G.hand or not G.hand.cards then
         return out
     end
@@ -609,7 +674,13 @@ function render.card_rects(w, h)
         -- Cards live in ROOM space like the hand, so subtracting the region
         -- origin (also ROOM-relative) is the whole conversion.
         local cx, cy = map(card.T.x, card.T.y)
-        out[i] = { x = cx, y = cy, w = card.T.w * scale, h = card.T.h * scale }
+        local rc = rects_out[-i]
+        if not rc then
+            rc = {}
+            rects_out[-i] = rc   -- pool lives in the negative keys
+        end
+        rc.x, rc.y, rc.w, rc.h = cx, cy, card.T.w * scale, card.T.h * scale
+        out[i] = rc
     end
     return out
 end

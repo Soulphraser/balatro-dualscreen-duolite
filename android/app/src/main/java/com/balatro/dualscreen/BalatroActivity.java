@@ -251,8 +251,7 @@ public class BalatroActivity extends GameActivity {
 
     private static ThorLeds leds;
 
-    @Keep
-    public static void setLedsFromNative(final int r, final int g, final int b) {
+    private static ThorLeds leds() {
         ThorLeds l = leds;
         if (l == null) {
             synchronized (BalatroActivity.class) {
@@ -260,7 +259,23 @@ public class BalatroActivity extends GameActivity {
                 l = leds;
             }
         }
-        l.setColor(r, g, b);
+        return l;
+    }
+
+    /**
+     * LOVE thread. Is the vendor LED service present? Lua asks once and, on
+     * any device without it, never runs its frame sampler -- which costs a
+     * synchronous GPU readback ten times a second for no output.
+     */
+    @Keep
+    public static boolean ledsAvailableFromNative() {
+        return leds().isAvailable();
+    }
+
+
+    @Keep
+    public static void setLedsFromNative(final int r, final int g, final int b) {
+        leds().setColor(r, g, b);
     }
 
     @Keep
@@ -332,14 +347,35 @@ public class BalatroActivity extends GameActivity {
         if (self == null || buf == null || w <= 0 || h <= 0) {
             return;
         }
-        UI.post(new Runnable() {
-            @Override public void run() {
-                if (self.companion != null) {
-                    self.companion.updateFrame(buf, w, h);
-                }
-            }
-        });
+        // Coalesce. The LOVE thread produces a frame every 16.6 ms; if the UI
+        // thread falls behind (GC, a slow blit on a small CPU), the old code
+        // queued one Runnable per frame and then blitted each of them -- the
+        // same shared buffer, several times over, each a multi-MB copy plus a
+        // texture re-upload, exactly when the UI thread had no time to spare.
+        // One pending blit is all that is ever useful: it always copies the
+        // newest frame. The Runnable is reused, so this allocates nothing.
+        frameWH = ((long) w << 32) | (h & 0xffffffffL);
+        if (FRAME_PENDING.compareAndSet(false, true)) {
+            UI.post(BLIT);
+        }
     }
+
+    // Width and height packed in one volatile so the UI thread can never see
+    // a new width paired with an old height across a panel resize.
+    private static volatile long frameWH;
+    private static final java.util.concurrent.atomic.AtomicBoolean FRAME_PENDING =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final Runnable BLIT = new Runnable() {
+        @Override public void run() {
+            FRAME_PENDING.set(false);
+            final BalatroActivity self = instance;
+            final ByteBuffer buf = sharedFrame;
+            if (self != null && buf != null && self.companion != null) {
+                long wh = frameWH;
+                self.companion.updateFrame(buf, (int) (wh >>> 32), (int) wh);
+            }
+        }
+    };
 
     /**
      * Lua -> Java, raw RGBA8 frame -- the byte[] FALLBACK path, kept for a

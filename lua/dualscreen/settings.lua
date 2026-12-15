@@ -34,8 +34,28 @@ function settings.enabled()
     if G.SETTINGS.dualscreen_larger_jokers == nil then
         G.SETTINGS.dualscreen_larger_jokers = true
     end
+    -- Panel CRT defaults OFF. It is a second full-screen post pass plus a
+    -- second canvas, on the panel that is already the expensive one (it is
+    -- rendered, read back and blitted every frame). On an entry-level GPU
+    -- such as the Adreno 610 it is the single most expensive optional effect.
     if G.SETTINGS.dualscreen_crt == nil then
-        G.SETTINGS.dualscreen_crt = true
+        G.SETTINGS.dualscreen_crt = false
+    end
+    -- Performance options. See perf.lua for what each one does and why.
+    if G.SETTINGS.dualscreen_lite == nil then
+        G.SETTINGS.dualscreen_lite = true
+    end
+    if G.SETTINGS.dualscreen_fast_bg == nil then
+        G.SETTINGS.dualscreen_fast_bg = true
+    end
+    if G.SETTINGS.dualscreen_bottom_res == nil then
+        G.SETTINGS.dualscreen_bottom_res = 2      -- 75%
+    end
+    if G.SETTINGS.dualscreen_top_res == nil then
+        G.SETTINGS.dualscreen_top_res = 1         -- 100%
+    end
+    if G.SETTINGS.dualscreen_panel_hz == nil then
+        G.SETTINGS.dualscreen_panel_hz = 1        -- 60 Hz
     end
     if G.SETTINGS.dualscreen_rgb_leds == nil then
         G.SETTINGS.dualscreen_rgb_leds = true
@@ -70,10 +90,54 @@ function settings.larger_jokers()
        and G.SETTINGS and G.SETTINGS.dualscreen_larger_jokers and true or false
 end
 
---- Apply the top screen's CRT effect to the panel as well.
+--- Apply the top screen's CRT effect to the panel as well. Lite mode
+--- overrides it: the panel CRT is a whole extra full-screen pass.
 function settings.crt2()
-    return settings.enabled()
+    return settings.enabled() and not settings.lite()
        and G.SETTINGS and G.SETTINGS.dualscreen_crt and true or false
+end
+
+-- Option tables for the cycles. Index is what G.SETTINGS stores, so a value
+-- persisted by one build stays meaningful to the next.
+settings.BOTTOM_RES = { 1.0, 0.75, 0.5 }
+settings.BOTTOM_RES_LABELS = { "100%", "75%", "50%" }
+settings.TOP_RES = { 1.0, 0.85, 0.75 }
+settings.TOP_RES_LABELS = { "100%", "85%", "75%" }
+settings.PANEL_HZ = { 60, 30 }
+settings.PANEL_HZ_LABELS = { "60 Hz", "30 Hz" }
+
+local function pick(tbl, idx, default)
+    return tbl[tonumber(idx) or 0] or default
+end
+
+--- Performance ("Lite") mode: panel CRT off, cheaper background shader,
+--- no LED frame sampling. Independent of the master toggle, like the FPS
+--- cap: it is about the device, not about the second screen.
+function settings.lite()
+    return not (G and G.SETTINGS and G.SETTINGS.dualscreen_lite == false)
+end
+
+--- Render the swirl background at its own block resolution and upscale it.
+function settings.fast_bg()
+    return not (G and G.SETTINGS and G.SETTINGS.dualscreen_fast_bg == false)
+end
+
+--- Internal render scale of the lower panel (1.0 = native panel pixels).
+function settings.bottom_scale()
+    return pick(settings.BOTTOM_RES,
+                G and G.SETTINGS and G.SETTINGS.dualscreen_bottom_res, 0.75)
+end
+
+--- Internal render scale of the top screen's game canvas.
+function settings.top_scale()
+    return pick(settings.TOP_RES,
+                G and G.SETTINGS and G.SETTINGS.dualscreen_top_res, 1.0)
+end
+
+--- How often the lower panel is refreshed.
+function settings.panel_hz()
+    return pick(settings.PANEL_HZ,
+                G and G.SETTINGS and G.SETTINGS.dualscreen_panel_hz, 60)
 end
 
 --- Cap the game at 60 fps (off = 120). Independent of the master toggle:
@@ -85,8 +149,25 @@ end
 --- Drive the joystick RGB LEDs from the game background. DELIBERATELY not
 --- gated on enabled(): the LEDs have nothing to do with the second screen and
 --- the feature is useful either way.
+---
+--- Also gated on the hardware actually being there. The sampler does a
+--- synchronous GPU readback of the whole frame ten times a second; on a
+--- device with no LED service (anything but the Thor) that stall bought
+--- nothing and showed up as a periodic dropped frame.
 function settings.rgb_leds()
+    if not settings.leds_present() then return false end
     return G.SETTINGS and G.SETTINGS.dualscreen_rgb_leds and true or false
+end
+
+local leds_present = nil
+function settings.leds_present()
+    if leds_present == nil then
+        local ok, res = pcall(function()
+            return require("dualscreen.bridge").leds_available()
+        end)
+        leds_present = (ok and res) and true or false
+    end
+    return leds_present
 end
 
 --- Called by the toggle. Persists immediately so the choice survives a crash
@@ -169,7 +250,12 @@ function settings.on_change()
            .. " cons=" .. tostring(settings.consumables())
            .. " jokers=" .. tostring(settings.larger_jokers())
            .. " crt2=" .. tostring(settings.crt2())
-           .. " rgb=" .. tostring(settings.rgb_leds()))
+           .. " rgb=" .. tostring(settings.rgb_leds())
+           .. " lite=" .. tostring(settings.lite())
+           .. " fastbg=" .. tostring(settings.fast_bg())
+           .. " bottom=" .. tostring(settings.bottom_scale())
+           .. " top=" .. tostring(settings.top_scale())
+           .. " panelhz=" .. tostring(settings.panel_hz()))
     if G and G.save_settings then
         pcall(G.save_settings, G)
     end
@@ -231,6 +317,19 @@ function settings.install()
     -- field at call time.
     -- The Ko-fi button's callback. pcall'd: openURL can be refused by the
     -- OS, and a settings button must never take the game down.
+    G.FUNCS.dualscreen_cycle_bottom_res = function(args)
+        G.SETTINGS.dualscreen_bottom_res = args.to_key
+        settings.on_change()
+    end
+    G.FUNCS.dualscreen_cycle_top_res = function(args)
+        G.SETTINGS.dualscreen_top_res = args.to_key
+        settings.on_change()
+    end
+    G.FUNCS.dualscreen_cycle_panel_hz = function(args)
+        G.SETTINGS.dualscreen_panel_hz = args.to_key
+        settings.on_change()
+    end
+
     G.FUNCS.dualscreen_kofi = function()
         pcall(love.system.openURL, "https://ko-fi.com/rosbean")
     end
@@ -301,18 +400,74 @@ function settings.install()
             -- Independent of the master toggle: the LEDs are hardware on the
             -- device itself, not a second-screen feature. Visible always,
             -- never stashed.
-            nodes[#nodes + 1] = create_toggle({
-                label = "AYN Thor: Enable RGB effects.",
-                ref_table = G.SETTINGS,
-                ref_value = "dualscreen_rgb_leds",
-                callback = settings.on_change,
-            })
+            -- Only offered where the LED service exists.
+            if settings.leds_present() then
+                nodes[#nodes + 1] = create_toggle({
+                    label = "AYN Thor: Enable RGB effects.",
+                    ref_table = G.SETTINGS,
+                    ref_value = "dualscreen_rgb_leds",
+                    callback = settings.on_change,
+                })
+            end
             nodes[#nodes + 1] = create_toggle({
                 label = "Limit to 60 FPS (saves battery)",
                 ref_table = G.SETTINGS,
                 ref_value = "dualscreen_fps60",
                 callback = settings.on_change,
             })
+
+            -- Performance column. Built separately and placed beside the
+            -- toggles: one long column no longer fits the settings box.
+            local perf = {
+                { n = G.UIT.R, config = { align = "cm", padding = 0.05 }, nodes = {
+                    { n = G.UIT.T, config = {
+                        text = "Performance", scale = 0.4,
+                        colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                    } },
+                } },
+                create_toggle({
+                    label = "Lite mode (low-end GPUs)",
+                    ref_table = G.SETTINGS,
+                    ref_value = "dualscreen_lite",
+                    callback = settings.on_change,
+                }),
+                create_toggle({
+                    label = "Fast background",
+                    ref_table = G.SETTINGS,
+                    ref_value = "dualscreen_fast_bg",
+                    callback = settings.on_change,
+                }),
+                create_option_cycle({
+                    w = 4, scale = 0.7,
+                    label = "Lower screen resolution",
+                    options = settings.BOTTOM_RES_LABELS,
+                    current_option = G.SETTINGS.dualscreen_bottom_res or 2,
+                    opt_callback = "dualscreen_cycle_bottom_res",
+                }),
+                create_option_cycle({
+                    w = 4, scale = 0.7,
+                    label = "Upper screen resolution",
+                    options = settings.TOP_RES_LABELS,
+                    current_option = G.SETTINGS.dualscreen_top_res or 1,
+                    opt_callback = "dualscreen_cycle_top_res",
+                }),
+                create_option_cycle({
+                    w = 4, scale = 0.7,
+                    label = "Lower screen refresh",
+                    options = settings.PANEL_HZ_LABELS,
+                    current_option = G.SETTINGS.dualscreen_panel_hz or 1,
+                    opt_callback = "dualscreen_cycle_panel_hz",
+                }),
+            }
+            local toggles = nodes
+            nodes = {
+                { n = G.UIT.R, config = { align = "cm", padding = 0.05 }, nodes = {
+                    { n = G.UIT.C, config = { align = "cm", padding = 0.05 },
+                      nodes = toggles },
+                    { n = G.UIT.C, config = { align = "cm", padding = 0.05 },
+                      nodes = perf },
+                } },
+            }
             -- Credit and a Ko-fi link. The button goes through
             -- love.system.openURL, which Android routes to the default
             -- browser; G.FUNCS.dualscreen_kofi is defined in install().

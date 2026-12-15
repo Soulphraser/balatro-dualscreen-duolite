@@ -157,6 +157,18 @@ function bridge.set_leds(r, g, b)
     return ok and res and true or false
 end
 
+--- Does this device have the vendor LED service (the AYN Thor's stick
+--- lighting)? Asked once by settings.leds_present(). A native module that
+--- predates leds_available() answers "no": on such a build the LED path stays
+--- off, which is the safe direction to fail.
+function bridge.leds_available()
+    if not ds or not ds.leds_available then
+        return false
+    end
+    local ok, res = pcall(ds.leds_available)
+    return ok and res and true or false
+end
+
 --- Is a companion Presentation currently up? This is what DS.active tracks.
 function bridge.companion_showing()
     if not ds then
@@ -202,8 +214,14 @@ local UNGATED = {
 }
 
 --- Drain the queue. Returns a list of {name, arg, generation}, stale dropped.
+-- Reused every tick. poll_events runs once per frame, and a fresh list per
+-- call was a steady trickle of garbage for a queue that is empty almost every
+-- frame. Callers iterate it immediately and never keep it.
+local events_out = {}
+
 function bridge.poll_events()
-    local out = {}
+    local out = events_out
+    for i = #out, 1, -1 do out[i] = nil end
     if not ds then
         return out
     end

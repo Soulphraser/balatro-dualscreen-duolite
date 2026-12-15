@@ -141,16 +141,22 @@ end
 --- `rects` is an optional list of {x,y,w,h} in screen-2 pixel space, produced
 --- by render.card_rects(). Under route (b) LOVE renders the hand, so Lua is
 --- the only side that knows where each card ended up; Java hit-tests these.
+-- One snapshot, rebuilt in place every tick. build() runs on every update
+-- while the panel is up, only to be compared against the last signature;
+-- almost every tick it is thrown away unchanged. Callers consume it at once
+-- (signature, serialise) and never keep it.
+local snap = { cards = {} }
+local card_pool = {}
+
 function snapshot.build(generation, rects)
-    local snap = {
-        generation = generation or 0,
-        mode = snapshot.display_mode(),
-        hands = 0,
-        discards = 0,
-        can_play = false,
-        can_discard = false,
-        cards = {},
-    }
+    snap.generation = generation or 0
+    snap.mode = snapshot.display_mode()
+    snap.hands = 0
+    snap.discards = 0
+    snap.can_play = false
+    snap.can_discard = false
+    local cards = snap.cards
+    for i = #cards, 1, -1 do cards[i] = nil end
 
     local round = G and G.GAME and G.GAME.current_round
     if round then
@@ -169,22 +175,24 @@ function snapshot.build(generation, rects)
         if hl then
             selected = selected + 1
         end
-        snap.cards[i] = {
-            rank = (card.base and card.base.value) or "?",
-            suit = (card.base and card.base.suit) or "?",
-            enhancement = enhancement_of(card),
-            edition = edition_of(card),
-            seal = card.seal or "none",
-            highlighted = hl,
-        }
+        local c = card_pool[i]
+        if not c then
+            c = {}
+            card_pool[i] = c
+        end
+        c.rank = (card.base and card.base.value) or "?"
+        c.suit = (card.base and card.base.suit) or "?"
+        c.enhancement = enhancement_of(card)
+        c.edition = edition_of(card)
+        c.seal = card.seal or "none"
+        c.highlighted = hl
         local rect = rects and rects[i]
         if rect then
-            snap.cards[i].x, snap.cards[i].y = rect.x, rect.y
-            snap.cards[i].w, snap.cards[i].h = rect.w, rect.h
+            c.x, c.y, c.w, c.h = rect.x, rect.y, rect.w, rect.h
         else
-            snap.cards[i].x, snap.cards[i].y = 0, 0
-            snap.cards[i].w, snap.cards[i].h = 0, 0
+            c.x, c.y, c.w, c.h = 0, 0, 0, 0
         end
+        cards[i] = c
     end
 
     snap.can_play = selected > 0 and snap.hands > 0
@@ -197,14 +205,22 @@ end
 --- Deliberately excludes card positions and any time-varying term: the ambient
 --- sway in cardarea.lua means the hand is NEVER visually static, so a
 --- position-sensitive signature would fire every frame (ADR 0001).
-function snapshot.signature(snap)
-    local parts = {
-        snap.mode, tostring(snap.hands), tostring(snap.discards),
-        tostring(#snap.cards),
-    }
-    for _, c in ipairs(snap.cards) do
-        parts[#parts + 1] = c.rank .. c.suit .. c.edition .. c.seal
-                            .. (c.highlighted and "*" or ".")
+local sig_parts = {}
+
+function snapshot.signature(s)
+    local parts = sig_parts
+    for i = #parts, 1, -1 do parts[i] = nil end
+    parts[1] = s.mode or "BLACK"
+    parts[2] = s.hands
+    parts[3] = s.discards
+    parts[4] = #s.cards
+    local n = 4
+    for _, c in ipairs(s.cards) do
+        n = n + 1; parts[n] = c.rank
+        n = n + 1; parts[n] = c.suit
+        n = n + 1; parts[n] = c.edition
+        n = n + 1; parts[n] = c.seal
+        n = n + 1; parts[n] = c.highlighted and "*" or "."
     end
     return table.concat(parts, "/")
 end

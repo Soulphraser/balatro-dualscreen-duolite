@@ -15,7 +15,7 @@
 
 DS = DS or {}
 
-DS.VERSION = "0.5"
+DS.VERSION = "0.6"
 
 -- True while a companion Presentation is actually up on a secondary display.
 -- Derived from the Java side, never assumed. Every dual-screen path sits
@@ -40,11 +40,13 @@ local keyboard = require("dualscreen.keyboard")
 local menu     = require("dualscreen.menu")
 local led      = require("dualscreen.led")
 local hud      = require("dualscreen.hud")
+local perf     = require("dualscreen.perf")
 
 DS.settings = settings
 pcall(settings.install)
 pcall(buttons.install)
 pcall(menu.install)
+pcall(perf.install)
 
 DS.gamepad = gamepad
 
@@ -226,6 +228,21 @@ DS.HASH2 = {}
 -- constant-time fact. Filled and cleared in lockstep with the list.
 DS.HASH2_SET = {}
 
+-- Spare HASH2 entries, recycled by DS.clear_hash2. Node references are cleared
+-- on the way in, so the pool never keeps a removed object alive.
+DS.HASH2_POOL = {}
+
+function DS.clear_hash2()
+    local h, pool = DS.HASH2, DS.HASH2_POOL
+    for i = #h, 1, -1 do
+        local e = h[i]
+        h[i] = nil
+        e.n = nil
+        pool[#pool + 1] = e
+    end
+    for k in pairs(DS.HASH2_SET) do DS.HASH2_SET[k] = nil end
+end
+
 -- Draw-time transform currently in force on the screen-2 pass.
 --
 --   hash_dy              y offset in tiles
@@ -247,14 +264,19 @@ if add_to_drawhash then
     function add_to_drawhash(obj)
         if DS.rendering_screen2 then
             DS.HASH2_SET[obj] = true
-            DS.HASH2[#DS.HASH2 + 1] = {
-                n  = obj,
-                dx = DS.hash_dx or 0,
-                dy = DS.hash_dy or 0,
-                s  = DS.hash_s or 1,
-                cx = DS.hash_cx or 0,
-                cy = DS.hash_cy or 0,
-            }
+            -- Entries come from a pool: the panel registers every drawn node
+            -- (cards twice over), every frame, and a new table per entry was
+            -- the overlay's largest source of garbage. See DS.clear_hash2.
+            local pool = DS.HASH2_POOL
+            local e = pool[#pool]
+            if e then pool[#pool] = nil else e = {} end
+            e.n  = obj
+            e.dx = DS.hash_dx or 0
+            e.dy = DS.hash_dy or 0
+            e.s  = DS.hash_s or 1
+            e.cx = DS.hash_cx or 0
+            e.cy = DS.hash_cy or 0
+            DS.HASH2[#DS.HASH2 + 1] = e
             return
         end
         return orig_add_to_drawhash(obj)
@@ -626,9 +648,14 @@ local last_active = nil
 DS.panel_w, DS.panel_h = 0, 0
 
 function love.update(dt)
+    -- Frame timing starts BEFORE vanilla's update, because vanilla's update
+    -- is where nuGC runs, and perf.gc_budget sizes the collector's slice from
+    -- how long the previous frame's work took.
+    perf.frame_begin()
     if orig_update then
         orig_update(dt)
     end
+    pcall(perf.reconcile)
 
     -- Axis handling. The stick produces no callback events on this pad, so it
     -- is polled -- the same way Controller:update_axis does
@@ -653,7 +680,8 @@ function love.update(dt)
     -- free-run; "off" means 120 -- the panel's refresh -- rather than
     -- vanilla's unbounded 500, which the menu was measured wasting at
     -- 142 fps once the frame path stopped throttling it.
-    G.FPS_CAP = settings.fps60() and 60 or 120
+    -- perf.fps_cap() refines it for vsync: see perf.lua, "Frame pacing".
+    G.FPS_CAP = perf.fps_cap()
 
     -- THE CONTROLLER PRESS ON A SCREEN-2 SECTION.
     --
@@ -815,7 +843,13 @@ function love.update(dt)
     -- them separate matters: when the toggle is off we still want to PAINT the
     -- panel (black), which needs the companion to be present, while the hand
     -- goes back to screen 1.
+    local was_present = DS.companion_present
     DS.companion_present = bridge.companion_showing()
+    if was_present and not DS.companion_present then
+        -- No panel, no panel canvases: hand the VRAM back.
+        pcall(render.release_all)
+        DS.reset_panel_pipeline()
+    end
     DS.active = DS.companion_present and settings.enabled()
     if DS.active ~= last_active then
         last_active = DS.active
@@ -1035,6 +1069,172 @@ local st_last, st_n, st_sum, st_min, st_max, st_report = 0, 0, 0, 1e9, 0, 0
 -- ease advances on it; timestamps within one frame are not distinct enough).
 DS.FRAME = 0
 
+--------------------------------------------------------------------------
+-- The panel pipeline.
+--
+-- Per pushed frame, in order:
+--
+--   1. READ BACK the slot rendered on the previous push (if any) and hand it
+--      to Java. That canvas was submitted a frame ago, so the GPU is done with
+--      it and glReadPixels does not have to wait for THIS frame's top-screen
+--      work -- which is what the old same-frame readback did, every frame.
+--   2. RENDER the panel into the other slot, at the internal resolution
+--      (Options > Settings > Dual Screen > Lower screen resolution).
+--
+-- So the panel shows the frame one push behind the game: 16.6 ms at 60 Hz.
+-- Hit-testing is unaffected -- DS.HASH2 always describes the newest render,
+-- and nothing moves meaningfully in one frame.
+--
+-- While the second screen is switched off (DS.active false) the panel is black
+-- and static; it is pushed once, not sixty times a second.
+--------------------------------------------------------------------------
+
+local pending_slot = nil      -- slot rendered on the last push, awaiting readback
+local pending_w, pending_h = 0, 0
+local next_slot = 1
+local black_pushed = false
+
+function DS.reset_panel_pipeline()
+    pending_slot = nil
+    black_pushed = false
+    force_push = true
+end
+
+local function readback_and_push(slot, cw, ch)
+    local canvas = render.get_canvas(cw, ch, slot)
+    if not canvas then return end
+    local okp, err = pcall(function()
+        -- Optional CRT pass: same shader and settings as the top screen. Off
+        -- by default and forced off in Lite mode -- it is a second
+        -- full-panel pass plus a second canvas.
+        local src = render.apply_crt(canvas, cw, ch, slot) or canvas
+        local img = src:newImageData()
+        -- Zero-copy first; the string path remains as the fallback for a
+        -- native module that predates push_pixels2.
+        if not bridge.push_pixels_data(img, cw, ch) then
+            bridge.push_pixels(img:getString(), cw, ch)
+        end
+        if img.release then img:release() end
+    end)
+    if not okp then
+        DS.log("frame push failed: " .. tostring(err))
+    end
+end
+
+local function panel_frame()
+    if not DS.companion_present or DS.panel_w == 0 then
+        return
+    end
+
+    -- A mode change must repaint even if nothing else did, or the panel holds
+    -- the last hand until something happens to force a push.
+    local mode_now = snapshot.display_mode()
+    if mode_now ~= DS.last_mode then
+        DS.last_mode = mode_now
+        DS.log("display mode -> " .. tostring(mode_now))
+        force_push = true
+    end
+
+    -- Second screen switched off: one black frame, then nothing until it
+    -- comes back. (render.draw paints black when not DS.active.)
+    if not DS.active then
+        if black_pushed then return end
+    else
+        black_pushed = false
+    end
+
+    frame_n = frame_n + 1
+    -- Push cadence, in frames (frame counting, never wall clock -- see
+    -- above). The panel rate setting picks 60 or 30 Hz; uncapped (120 fps)
+    -- keeps the historical every-other-frame.
+    local hz = settings.panel_hz()
+    local cap = G.FPS_CAP or 60
+    local n
+    if cap <= 70 then
+        n = (hz >= 60) and 1 or 2
+    else
+        n = (hz >= 60) and DS.PUSH_EVERY or (DS.PUSH_EVERY * 2)
+    end
+    if n < 1 then n = 1 end
+    if not force_push and (frame_n % n) ~= 0 then
+        return
+    end
+    force_push = false
+
+    if DS.PACING_DEBUG then
+        local now = love.timer.getTime()
+        if st_last > 0 then
+            local dt = (now - st_last) * 1000
+            st_n, st_sum = st_n + 1, st_sum + dt
+            if dt < st_min then st_min = dt end
+            if dt > st_max then st_max = dt end
+        end
+        st_last = now
+        if now - st_report > 5 and st_n > 0 then
+            st_report = now
+            DS.log(("pacing: n=%d mean=%.1f min=%.1f max=%.1f ms  game=%d fps  heap=%.0f MB")
+                :format(st_n, st_sum / st_n, st_min, st_max, love.timer.getFPS(),
+                        collectgarbage("count") / 1024))
+            st_n, st_sum, st_min, st_max = 0, 0, 1e9, 0
+        end
+    end
+
+    -- Internal resolution. w x h stays the VIEW size -- the space touches,
+    -- card rects and the region fit are in -- and only the canvas shrinks.
+    local scale = settings.bottom_scale()
+    local cw = math.max(1, math.floor(DS.panel_w * scale + 0.5))
+    local ch = math.max(1, math.floor(DS.panel_h * scale + 0.5))
+
+    -- 1. Read back last push's slot. A size change since then invalidates it.
+    if pending_slot and pending_w == cw and pending_h == ch then
+        readback_and_push(pending_slot, cw, ch)
+    end
+    pending_slot = nil
+
+    -- 2. Render this push into the other slot.
+    local slot = next_slot
+    next_slot = (slot == 1) and 2 or 1
+    local canvas = render.get_canvas(cw, ch, slot)
+    if not canvas then
+        return
+    end
+
+    -- The hash is rebuilt every pass, exactly as the game rebuilds
+    -- G.DRAW_HASH every frame (misc_functions.lua:624). Clearing in place keeps
+    -- the table identity stable for anything holding a reference.
+    DS.clear_hash2()
+
+    local ok, drew = pcall(render.draw, canvas, DS.panel_w, DS.panel_h)
+    -- Belt and braces: render.draw clears this itself, but if it ever errors
+    -- mid-pass the flag would stay set and add_to_drawhash would be suppressed
+    -- forever -- leaving the whole game uninteractive with no obvious cause.
+    DS.rendering_screen2 = false
+    -- Same belt and braces for the other draw-pass state. DS.defer_area in
+    -- particular is latched by a section mid-draw; if a throw escaped before it
+    -- was cleared, that card area would be skipped by its parent UIBox forever
+    -- and simply never appear again.
+    DS.defer_area = nil
+    DS.hash_dx, DS.hash_dy = 0, 0
+    DS.hash_s, DS.hash_cx, DS.hash_cy = 1, 0, 0
+    if not ok then
+        DS.log("render failed: " .. tostring(drew))
+        DS.RENDER_BROKEN = true
+        return
+    end
+    if not drew then
+        return
+    end
+
+    if not DS.active then
+        -- The black frame: push it now rather than a frame later, then stop.
+        readback_and_push(slot, cw, ch)
+        black_pushed = true
+        return
+    end
+
+    pending_slot, pending_w, pending_h = slot, cw, ch
+end
+
 function love.draw()
     DS.FRAME = DS.FRAME + 1
     -- CLEAR THE BACKBUFFER. Vanilla never does, and on this platform that is
@@ -1066,95 +1266,8 @@ function love.draw()
     -- tick is what lets the LEDs read the real picture.
     pcall(led.reconcile)
 
-    if not DS.companion_present or DS.panel_w == 0 then
-        return
-    end
-
-    -- A mode change must repaint even if nothing else did, or the panel holds
-    -- the last hand until something happens to force a push.
-    local mode_now = snapshot.display_mode()
-    if mode_now ~= DS.last_mode then
-        DS.last_mode = mode_now
-        DS.log("display mode -> " .. tostring(mode_now))
-        force_push = true
-    end
-
-    frame_n = frame_n + 1
-    -- At the 60 fps cap the panel pushes EVERY frame: 60 Hz on the panel,
-    -- same smoothness as the uncapped 119/2. Every-frame pushes were
-    -- unaffordable when N=2 was measured -- that was the old string-copy
-    -- path; the zero-copy handoff fits easily in a 16.6 ms frame.
-    local n = (G.FPS_CAP and G.FPS_CAP <= 70) and 1 or DS.PUSH_EVERY
-    if n < 1 then n = 1 end
-    if not force_push and (frame_n % n) ~= 0 then
-        return
-    end
-    force_push = false
-
-    if DS.PACING_DEBUG then
-        local now = love.timer.getTime()
-        if st_last > 0 then
-            local dt = (now - st_last) * 1000
-            st_n, st_sum = st_n + 1, st_sum + dt
-            if dt < st_min then st_min = dt end
-            if dt > st_max then st_max = dt end
-        end
-        st_last = now
-        if now - st_report > 5 and st_n > 0 then
-            st_report = now
-            DS.log(("pacing: n=%d mean=%.1f min=%.1f max=%.1f ms  game=%d fps")
-                :format(st_n, st_sum / st_n, st_min, st_max, love.timer.getFPS()))
-            st_n, st_sum, st_min, st_max = 0, 0, 1e9, 0
-        end
-    end
-
-    local canvas = render.get_canvas(DS.panel_w, DS.panel_h)
-    if not canvas then
-        return
-    end
-
-    -- The hash is rebuilt every pass, exactly as the game rebuilds
-    -- G.DRAW_HASH every frame (misc_functions.lua:624). Clearing in place keeps
-    -- the table identity stable for anything holding a reference.
-    for i = #DS.HASH2, 1, -1 do DS.HASH2[i] = nil end
-    for k in pairs(DS.HASH2_SET) do DS.HASH2_SET[k] = nil end
-
-    local ok, drew = pcall(render.draw, canvas, DS.panel_w, DS.panel_h)
-    -- Belt and braces: render.draw clears this itself, but if it ever errors
-    -- mid-pass the flag would stay set and add_to_drawhash would be suppressed
-    -- forever -- leaving the whole game uninteractive with no obvious cause.
-    DS.rendering_screen2 = false
-    -- Same belt and braces for the other draw-pass state. DS.defer_area in
-    -- particular is latched by a section mid-draw; if a throw escaped before it
-    -- was cleared, that card area would be skipped by its parent UIBox forever
-    -- and simply never appear again.
-    DS.defer_area = nil
-    DS.hash_dx, DS.hash_dy = 0, 0
-    DS.hash_s, DS.hash_cx, DS.hash_cy = 1, 0, 0
-    if not ok then
-        DS.log("render failed: " .. tostring(drew))
-        DS.RENDER_BROKEN = true
-        return
-    end
-    if not drew then
-        return
-    end
-
-    local okp, err = pcall(function()
-        -- Optional CRT pass: the panel gets the same shader, same settings,
-        -- as the top screen. Nil means off; push the plain canvas.
-        local src = render.apply_crt(canvas, DS.panel_w, DS.panel_h) or canvas
-        local img = src:newImageData()
-        -- Zero-copy first; the string path remains as the
-        -- fallback for a native module that predates push_pixels2.
-        if not bridge.push_pixels_data(img, DS.panel_w, DS.panel_h) then
-            bridge.push_pixels(img:getString(), DS.panel_w, DS.panel_h)
-        end
-        if img.release then img:release() end
-    end)
-    if not okp then
-        DS.log("frame push failed: " .. tostring(err))
-    end
+    panel_frame()
+    perf.frame_end()
 end
 
 DS.log("overlay loaded, version " .. DS.VERSION)

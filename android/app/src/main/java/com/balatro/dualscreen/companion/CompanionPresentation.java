@@ -91,9 +91,54 @@ public class CompanionPresentation extends Presentation {
 
         view = new CompanionProbeView(getContext());
         setContentView(view);
+        goFullscreen(window);
     }
 
     /** Push a one-line status string to the probe view. */
+    /**
+     * Give the content view the WHOLE panel.
+     *
+     * With system bars showing, the view is the panel minus the bar (the
+     * Thor's 1240x1080 display gave a 1240x1025 view), so the panel's aspect
+     * ratio is not the view's: a 4:3 1280x960 lower screen would be
+     * letterboxed inside a shorter-than-4:3 view and the bottom strip
+     * wasted. Hiding the bars makes the view exactly the panel. Lua still
+     * queries the real view size (bridge.panel_size), so nothing here assumes
+     * a resolution; touches remain in view pixels either way.
+     */
+    @SuppressWarnings("deprecation")
+    private static void goFullscreen(Window window) {
+        if (window == null) return;
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams lp = window.getAttributes();
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams
+                        .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                window.setAttributes(lp);
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(false);
+                android.view.WindowInsetsController c = window.getInsetsController();
+                if (c != null) {
+                    c.hide(android.view.WindowInsets.Type.systemBars());
+                    c.setSystemBarsBehavior(android.view.WindowInsetsController
+                            .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                }
+            } else {
+                window.getDecorView().setSystemUiVisibility(
+                        android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("BalatroDS", "companion fullscreen failed", e);
+        }
+    }
+
     public void setStatus(String status) {
         if (view != null) {
             view.setStatus(status);

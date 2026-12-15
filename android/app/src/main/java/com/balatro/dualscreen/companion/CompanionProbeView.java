@@ -114,6 +114,15 @@ public class CompanionProbeView extends View {
 
     private Bitmap frame;
     private ByteBuffer frameBuf;
+
+    /**
+     * The frame may arrive smaller than the view: Lua renders the panel at a
+     * configurable internal scale (Options > Settings > Dual Screen > Lower
+     * screen resolution) to save GPU fill rate, readback and upload
+     * bandwidth. Bilinear filtering on the upscale keeps text and card edges
+     * smooth; at 100% src == dst and the filter is a no-op.
+     */
+    private final Paint blitPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private long blitTotalNs, blitCount;
     private final Rect frameSrc = new Rect();
     private final Rect frameDst = new Rect();
@@ -150,6 +159,11 @@ public class CompanionProbeView extends View {
      */
     public void updateFrame(ByteBuffer buf, int w, int h) {
         if (buf == null || w <= 0 || h <= 0) {
+            return;
+        }
+        // A resize swaps the shared buffer; a blit queued against the old
+        // dimensions must not read past the new one.
+        if (buf.capacity() < w * h * 4) {
             return;
         }
         long t0 = SystemClock.elapsedRealtimeNanos();
@@ -413,7 +427,7 @@ public class CompanionProbeView extends View {
 
         if (frame != null && !frame.isRecycled()) {
             frameDst.set(0, 0, w, h);
-            c.drawBitmap(frame, frameSrc, frameDst, null);
+            c.drawBitmap(frame, frameSrc, frameDst, blitPaint);
             // No optimistic outline. The round trip measures 3-7 ms and the
             // local feedback was insurance rather than necessity; LOVE renders
             // the game's own selection lift on screen 2, so
