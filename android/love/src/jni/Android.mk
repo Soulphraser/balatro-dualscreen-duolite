@@ -8,7 +8,16 @@ ifeq ($(OS),Windows_NT)
     # exactly this reason, but the Android Gradle Plugin passes
     # LOCAL_SHORT_COMMANDS=false on the command line, which beats any plain
     # makefile assignment -- only `override` can win against it.
-    override LOCAL_SHORT_COMMANDS := true
+    #
+    # NOT during AGP's configure pass. That pass is a dry run (make -n) used
+    # to harvest compile commands; short commands write their list files
+    # while the makefile is expanded, into object directories a dry run
+    # never creates, so it dies with "open: ...cflags.tmp: No such file".
+    # MAKEFLAGS' first word holds the single-letter flags, so 'n' there
+    # means -n. The real build has no -n and gets response files.
+    ifeq (,$(findstring n,$(firstword -$(MAKEFLAGS))))
+        override LOCAL_SHORT_COMMANDS := true
+    endif
 else
     SHELL_EXECUTOR := sh
     SCRIPT_EXTENSION := sh
