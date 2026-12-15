@@ -277,7 +277,9 @@ def do_icon(balatro):
 
 def do_gradle(output):
     step(6, 6, "Building the APK (Gradle)")
-    gradlew = os.path.join(ANDROID_DIR, "gradlew")
+    # Windows runs the batch wrapper; the extensionless one is a sh script.
+    gradlew = os.path.join(ANDROID_DIR,
+                           "gradlew.bat" if os.name == "nt" else "gradlew")
     if not os.path.isfile(gradlew):
         raise SystemExit(
             "ERROR: %s not found. Is android/ populated?" % gradlew
