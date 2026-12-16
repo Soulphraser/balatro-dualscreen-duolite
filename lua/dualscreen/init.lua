@@ -474,6 +474,69 @@ local function describe(v)
                 tostring(v.states and v.states.collide and v.states.collide.can))
 end
 
+--- Walk up from a hit node to the nearest one that will actually DO
+--- something when clicked, or nil.
+---
+--- Two cases, and the distinction matters. A UIElement's click is inert
+--- unless config.button is set (ui.lua:966 gates the whole body on it), so
+--- decorative elements -- labels, container rows, the box around the sort
+--- buttons -- have a click method that does nothing. Stopping at one of those
+--- swallows the tap instead of letting it reach the button underneath.
+--- Cards and card areas are the other case: Card:click (card.lua:4610) and
+--- CardArea:click (cardarea.lua:613) are real overrides with no
+--- config.button, and must be taken as-is.
+---
+--- One addition for touch: the MIDDLE of an option cycle (the value box,
+--- config.id 'cycle_main', UI_definitions.lua create_option_cycle) does
+--- nothing in vanilla -- only the small < > arrows do. On a small touch panel
+--- that is the wrong way round, so a tap on the value steps it forward, as the
+--- right arrow would.
+local function actionable_from(node)
+    local guard = 0
+    while node and guard < 32 do
+        guard = guard + 1
+        local cfg = node.config
+        if cfg and cfg.id == "cycle_main" and node.parent and node.parent.children then
+            for _, sib in ipairs(node.parent.children) do
+                if sib.config and sib.config.button == "option_cycle"
+                   and sib.config.ref_value == "r" then
+                    return sib
+                end
+            end
+        end
+        local is_ui_element = cfg ~= nil and node.UIBox ~= nil
+        local actionable
+        if is_ui_element then
+            actionable = cfg.button ~= nil
+        else
+            actionable = node.click ~= nil and node.click ~= NODE_CLICK
+        end
+        if actionable then return node end
+        node = node.parent
+    end
+    return nil
+end
+
+-- Rings of probe offsets, in panel pixels, nearest first.
+local SLOP_RINGS = { 14, 28, 42 }
+local SLOP_DIRS = {
+    { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+    { 0.7, 0.7 }, { -0.7, 0.7 }, { 0.7, -0.7 }, { -0.7, -0.7 },
+}
+
+local function slop_search(px, py)
+    for _, r in ipairs(SLOP_RINGS) do
+        for _, d in ipairs(SLOP_DIRS) do
+            local n = DS.hit_test(px + d[1] * r, py + d[2] * r)
+            local t = n and actionable_from(n)
+            -- Only BUTTONS widen. A card's art already fills its rect, and
+            -- letting a near-miss select a card would be worse than nothing.
+            if t and t.config and t.config.button then return t end
+        end
+    end
+    return nil
+end
+
 function DS.click_at(px, py)
     -- THE INTRO IS NOT MADE OF NODES. During the splash there is nothing on
     -- screen 2 to hit-test against, and vanilla does not resolve a node there
@@ -509,53 +572,24 @@ function DS.click_at(px, py)
             end
         end
     end
-    local guard = 0
-    while node and guard < 32 do
-        guard = guard + 1
-
-        -- Find the nearest ancestor that will ACTUALLY DO SOMETHING.
-        --
-        -- Two cases, and the distinction matters. A UIElement's click is inert
-        -- unless config.button is set (ui.lua:966 gates the whole body on it),
-        -- so decorative elements -- labels, container rows, the box around the
-        -- sort buttons -- have a click method that does nothing. Stopping at
-        -- one of those swallows the tap instead of letting it reach the button
-        -- underneath. Observed: a tap near the sort buttons resolving to
-        --     hit=node T=(9.83,10.92 0.75x0.35)
-        -- which was the "Sort Hand" label, so the tap did nothing at all.
-        --
-        -- Cards and card areas are the other case: Card:click (card.lua:4610)
-        -- and CardArea:click (cardarea.lua:613) are real overrides with no
-        -- config.button, and must be taken as-is.
-        local cfg = node.config
-        local is_ui_element = cfg ~= nil and node.UIBox ~= nil
-        local actionable
-        if is_ui_element then
-            actionable = cfg.button ~= nil
-        else
-            actionable = node.click ~= nil and node.click ~= NODE_CLICK
-        end
-
-        if actionable then
-            DS.mark_touch_input()
-            local ok, err = pcall(node.click, node)
-            if not ok then
-                DS.log("click failed: " .. tostring(err))
-            end
-            if DS.CLICK_DEBUG and node.ability then
-                local ch = node.children or {}
-                DS.log(("  after click: highlighted=%s use_button=%s area=%s hid.ctrl=%s")
-                    :format(tostring(node.highlighted),
-                            tostring(ch.use_button ~= nil),
-                            tostring(node.area and node.area.config
-                                     and node.area.config.type),
-                            tostring(hid and hid.controller)))
-            end
-            return true
-        end
-        node = node.parent
+    local target = actionable_from(node)
+    if not target then
+        -- TOUCH SLOP. On a 4.2" panel many of Balatro's controls are a few
+        -- millimetres across -- the < > arrows of an option cycle most of all
+        -- -- and a fingertip covers more than that. When the exact point hits
+        -- nothing that acts, try points in widening rings around it and take
+        -- the first actionable thing found, nearest ring first. An exact hit
+        -- always wins, so densely packed controls behave as before.
+        target = slop_search(px, py)
     end
-    return false
+    if not target then return false end
+
+    DS.mark_touch_input()
+    local ok, err = pcall(target.click, target)
+    if not ok then
+        DS.log("click failed: " .. tostring(err))
+    end
+    return true
 end
 
 -- Individual Cards too.
@@ -694,9 +728,11 @@ function love.update(dt)
     -- is where nuGC runs, and perf.gc_budget sizes the collector's slice from
     -- how long the previous frame's work took.
     perf.frame_begin()
+    local t_update = love.timer.getTime()
     if orig_update then
         orig_update(dt)
     end
+    perf.add_time("update", love.timer.getTime() - t_update)
     pcall(perf.reconcile)
 
     -- Axis handling. The stick produces no callback events on this pad, so it
@@ -1167,6 +1203,28 @@ local function readback_and_push(slot, cw, ch)
     end
 end
 
+--- Read back the slot rendered on the previous push and hand it to Java.
+---
+--- Called at the very TOP of love.draw, before Game:draw has submitted any of
+--- this frame's work. glReadPixels on some mobile drivers waits for every
+--- command queued so far, not just the ones touching the canvas being read;
+--- issued after the top screen was queued, that made the CPU sit out the
+--- whole top-screen GPU frame. At the top of the frame the queue holds only
+--- the previous frame, which the GPU has (nearly) finished.
+function DS.panel_readback()
+    if not pending_slot or not DS.companion_present or DS.panel_w == 0 then return end
+    local scale = settings.bottom_scale()
+    local cw = math.max(1, math.floor(DS.panel_w * scale + 0.5))
+    local ch = math.max(1, math.floor(DS.panel_h * scale + 0.5))
+    local slot = pending_slot
+    pending_slot = nil
+    if pending_w == cw and pending_h == ch then
+        local t = love.timer.getTime()
+        readback_and_push(slot, cw, ch)
+        perf.add_time("readback", love.timer.getTime() - t)
+    end
+end
+
 local function panel_frame()
     if not DS.companion_present or DS.panel_w == 0 then
         return
@@ -1231,10 +1289,8 @@ local function panel_frame()
     local cw = math.max(1, math.floor(DS.panel_w * scale + 0.5))
     local ch = math.max(1, math.floor(DS.panel_h * scale + 0.5))
 
-    -- 1. Read back last push's slot. A size change since then invalidates it.
-    if pending_slot and pending_w == cw and pending_h == ch then
-        readback_and_push(pending_slot, cw, ch)
-    end
+    -- 1. Last push's slot was already read back at the top of love.draw
+    --    (DS.panel_readback); anything still pending is stale.
     pending_slot = nil
 
     -- 2. Render this push into the other slot.
@@ -1303,16 +1359,22 @@ function love.draw()
     -- crt = 0 the mask is 1 everywhere so nothing changes.
     love.graphics.clear(0, 0, 0, 1)
 
+    pcall(DS.panel_readback)
+
+    local t_draw = love.timer.getTime()
     if orig_draw then
         orig_draw()
     end
+    perf.add_time("draw", love.timer.getTime() - t_draw)
 
     -- The frame is in G.CANVAS now: the one moment it is complete and has not
     -- yet been through the CRT pass. Sampling here rather than in the update
     -- tick is what lets the LEDs read the real picture.
     pcall(led.reconcile)
 
+    local t_panel = love.timer.getTime()
     panel_frame()
+    perf.add_time("lower", love.timer.getTime() - t_panel)
     pcall(perf.prewarm_shaders)
     perf.frame_end()
     -- After frame_end on purpose: the counter measures the game, not itself.

@@ -62,11 +62,19 @@ perf.last_cost = 0        -- seconds of CPU work in the last update+draw
 local win = {
     t0 = 0, last = 0, n = 0, sum = 0, max = 0, drops = 0,
     cost = 0, present = 0, present_n = 0, gc = 0, pushes = 0,
+    update = 0, draw = 0, lower = 0, readback = 0,
 }
 perf.stats = {
     fps = 0, avg_ms = 0, max_ms = 0, drops = 0, cpu_ms = 0,
     present_ms = 0, gc_ms = 0, panel_sent = 0, heap_mb = 0,
+    update_ms = 0, draw_ms = 0, lower_ms = 0, readback_ms = 0,
 }
+
+--- Accumulate time for one phase of the frame (update / draw / lower /
+--- readback), for the counter's breakdown line.
+function perf.add_time(phase, dt)
+    win[phase] = (win[phase] or 0) + dt
+end
 perf.vsync_paced = nil    -- nil until measured
 
 local DROP_S = 1.5 / 60   -- a frame longer than this showed twice on a 60 Hz panel
@@ -82,6 +90,10 @@ local function publish(now)
         st.cpu_ms  = win.cost / win.n * 1000
         st.gc_ms   = win.gc / win.n * 1000
         st.panel_sent = win.pushes / span
+        st.update_ms   = win.update / win.n * 1000
+        st.draw_ms     = win.draw / win.n * 1000
+        st.lower_ms    = win.lower / win.n * 1000
+        st.readback_ms = win.readback / win.n * 1000
     end
     st.present_ms = win.present_n > 0 and (win.present / win.present_n * 1000) or 0
     st.heap_mb = collectgarbage("count") / 1024
@@ -97,6 +109,7 @@ local function publish(now)
     end
     win.t0, win.n, win.sum, win.max, win.drops = now, 0, 0, 0, 0
     win.cost, win.present, win.present_n, win.gc, win.pushes = 0, 0, 0, 0, 0
+    win.update, win.draw, win.lower, win.readback = 0, 0, 0, 0
 end
 
 function perf.frame_begin()
@@ -390,8 +403,11 @@ local function build_counter_text()
     local lines = {
         ("%d FPS   %.1f ms   worst %.1f ms"):format(st.fps + 0.5, st.avg_ms, st.max_ms),
         ("dropped %.0f/s   cpu %.1f ms   gc %.2f ms"):format(st.drops, st.cpu_ms, st.gc_ms),
-        ("pacing %s (present waits %.1f ms)   cpu boost %s")
-            :format(pacing, st.present_ms, perf.hint_live and "on" or "off"),
+        ("update %.1f  top %.1f  lower %.1f  readback %.1f ms")
+            :format(st.update_ms, st.draw_ms, st.lower_ms, st.readback_ms),
+        ("pacing %s (present waits %.1f ms)   cpu boost %s   lua jit %s")
+            :format(pacing, st.present_ms, perf.hint_live and "on" or "off",
+                    perf.jit_state()),
     }
     if DS and DS.companion_present then
         local shown = panel_shown and ("%d"):format(panel_shown) or "?"
@@ -514,7 +530,49 @@ function perf.apply_text_scale()
     if m ~= 1 then DS.log(("perf: text scale %.2f"):format(m)) end
 end
 
+--------------------------------------------------------------------------
+-- LuaJIT's compiler.
+--
+-- love-android switches the JIT OFF on every ARM device (jitsetup.lua, in the
+-- engine: "Actually just turn the whole thing off for arm(64)"), so all of
+-- Balatro's game logic and UI code runs in LuaJIT's interpreter. On the
+-- Thor's Snapdragon 8 Gen 2 that went unnoticed; on a Snapdragon 665 class
+-- CPU it is most of the frame -- the counter showed ~36 ms of CPU per frame
+-- on the title screen alone. The reason given upstream is LuaJIT issue #285:
+-- on arm64, compiled code must live within a short branch range of the VM,
+-- and when that address range fills, compilation fails (slowly). That is a
+-- real risk, so this is a toggle (Options > Settings > Dual Screen > Lua
+-- JIT compiler), ON by default because the measured win is large, and the
+-- counter shows its state.
+--------------------------------------------------------------------------
+
+local jit_applied = nil
+
+function perf.jit_state()
+    if type(jit) ~= "table" or not jit.status then return "n/a" end
+    local ok, on = pcall(jit.status)
+    return (ok and on) and "on" or "off"
+end
+
+local function reconcile_jit()
+    if type(jit) ~= "table" or not jit.on then return end
+    local want = settings.lua_jit()
+    if want == jit_applied then return end
+    jit_applied = want
+    if want then
+        -- Generous limits: the game's UI code is large and branchy.
+        pcall(jit.opt.start, "maxtrace=4000", "maxrecord=16000",
+              "maxmcode=32768", "sizemcode=256")
+        jit.on()
+    else
+        jit.off()
+        pcall(jit.flush)
+    end
+    DS.log("perf: lua jit " .. perf.jit_state())
+end
+
 function perf.reconcile()
+    pcall(reconcile_jit)
     pcall(reconcile_top_scale)
     pcall(reconcile_shader)
 end

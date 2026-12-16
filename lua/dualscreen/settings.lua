@@ -57,6 +57,9 @@ function settings.enabled()
     if G.SETTINGS.dualscreen_text_scale == nil then
         G.SETTINGS.dualscreen_text_scale = 1      -- 100%
     end
+    if G.SETTINGS.dualscreen_lua_jit == nil then
+        G.SETTINGS.dualscreen_lua_jit = true
+    end
     if G.SETTINGS.dualscreen_fps_counter == nil then
         G.SETTINGS.dualscreen_fps_counter = false
     end
@@ -147,6 +150,11 @@ end
 function settings.text_scale()
     return pick(settings.TEXT_SCALE,
                 G and G.SETTINGS and G.SETTINGS.dualscreen_text_scale, 1.0)
+end
+
+--- Run Lua through LuaJIT's compiler (love-android disables it on ARM).
+function settings.lua_jit()
+    return not (G and G.SETTINGS and G.SETTINGS.dualscreen_lua_jit == false)
 end
 
 --- Draw the performance counter in the top screen's corner.
@@ -314,6 +322,33 @@ function settings.kofi_badge()
     return sprite
 end
 
+--- A create_option_cycle with arrows sized for fingers.
+---
+--- Vanilla's < > arrows are 0.6*scale tiles wide (UI_definitions.lua,
+--- create_option_cycle) -- about 22x36 px on a 1280x960 4.2" panel, a few
+--- millimetres. Same definition, bigger targets: the two arrow columns get a
+--- wider and taller minimum and a larger glyph. Behaviour is untouched; the
+--- arrows still fire vanilla's option_cycle.
+local function big_cycle(args)
+    local t = create_option_cycle(args)
+    local function walk(n)
+        if type(n) ~= "table" then return end
+        local c = n.config
+        if c and c.button == "option_cycle" then
+            c.minw = 1.0
+            c.minh = 0.75
+            for _, ch in ipairs(n.nodes or {}) do
+                if ch.config and ch.config.ref_value then
+                    ch.config.scale = (ch.config.scale or 0.4) * 1.5
+                end
+            end
+        end
+        for _, ch in ipairs(n.nodes or {}) do walk(ch) end
+    end
+    walk(t)
+    return t
+end
+
 function settings.install()
     if type(create_tabs) ~= "function"
        or not G or not G.UIDEF or type(G.UIDEF.settings_tab) ~= "function" then
@@ -456,6 +491,12 @@ function settings.install()
                     callback = settings.on_change,
                 }),
                 create_toggle({
+                    label = "Lua JIT compiler (faster)",
+                    ref_table = G.SETTINGS,
+                    ref_value = "dualscreen_lua_jit",
+                    callback = settings.on_change,
+                }),
+                create_toggle({
                     label = "Show FPS counter",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_fps_counter",
@@ -467,29 +508,29 @@ function settings.install()
                     ref_value = "dualscreen_fast_bg",
                     callback = settings.on_change,
                 }),
-                create_option_cycle({
-                    w = 4, scale = 0.62,
+                big_cycle({
+                    w = 3.2, scale = 0.62,
                     label = "Lower screen resolution",
                     options = settings.BOTTOM_RES_LABELS,
                     current_option = G.SETTINGS.dualscreen_bottom_res or 2,
                     opt_callback = "dualscreen_cycle_bottom_res",
                 }),
-                create_option_cycle({
-                    w = 4, scale = 0.62,
+                big_cycle({
+                    w = 3.2, scale = 0.62,
                     label = "Upper screen resolution",
                     options = settings.TOP_RES_LABELS,
                     current_option = G.SETTINGS.dualscreen_top_res or 1,
                     opt_callback = "dualscreen_cycle_top_res",
                 }),
-                create_option_cycle({
-                    w = 4, scale = 0.62,
+                big_cycle({
+                    w = 3.2, scale = 0.62,
                     label = "Text size (applies on restart)",
                     options = settings.TEXT_SCALE_LABELS,
                     current_option = G.SETTINGS.dualscreen_text_scale or 1,
                     opt_callback = "dualscreen_cycle_text_scale",
                 }),
-                create_option_cycle({
-                    w = 4, scale = 0.62,
+                big_cycle({
+                    w = 3.2, scale = 0.62,
                     label = "Lower screen refresh",
                     options = settings.PANEL_HZ_LABELS,
                     current_option = G.SETTINGS.dualscreen_panel_hz or 1,
