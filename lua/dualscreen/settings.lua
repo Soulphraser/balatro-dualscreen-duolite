@@ -367,35 +367,7 @@ function settings.on_change()
 end
 
 
--- The badge IMAGE is cached for the session; the Sprite wrapping it is not
--- (see the tab builder). false = tried and failed, so a missing file costs
--- one attempt rather than one per tab open.
-local kofi_image = nil
-
 local UI_K = 1   -- widget scale for the tab being built (see settings_tab)
-
-function settings.kofi_badge()
-    if kofi_image == nil then
-        local ok, img = pcall(love.graphics.newImage,
-                              "dualscreen/support_me_on_kofi_dark.png")
-        kofi_image = (ok and img) or false
-    end
-    if not kofi_image then return nil end
-    local ok, sprite = pcall(function()
-        local w = 3.0 * UI_K
-        local h = w * kofi_image:getHeight() / kofi_image:getWidth()
-        return Sprite(0, 0, w, h, {
-            image = kofi_image,
-            px = kofi_image:getWidth(),
-            py = kofi_image:getHeight(),
-        }, { x = 0, y = 0 })
-    end)
-    if not ok then
-        DS.log("kofi badge sprite failed: " .. tostring(sprite))
-        return nil
-    end
-    return sprite
-end
 
 --- A create_option_cycle with arrows sized for fingers.
 ---
@@ -451,8 +423,6 @@ function settings.install()
     -- G.UIDEF.settings_tab. That is our own wrapper by this point, which is
     -- exactly what makes the comparison work: create_UIBox_settings reads the
     -- field at call time.
-    -- The Ko-fi button's callback. pcall'd: openURL can be refused by the
-    -- OS, and a settings button must never take the game down.
     G.FUNCS.dualscreen_cycle_bottom_res = function(args)
         G.SETTINGS.dualscreen_bottom_res2 = args.to_key
         settings.on_change()
@@ -479,9 +449,6 @@ function settings.install()
         settings.on_change()
     end
 
-    G.FUNCS.dualscreen_kofi = function()
-        pcall(love.system.openURL, "https://ko-fi.com/rosbean")
-    end
 
     local orig_create_tabs = create_tabs
     function create_tabs(args)
@@ -677,65 +644,25 @@ function settings.install()
                       nodes = perf },
                 } },
             }
-            -- Credit and a Ko-fi link. The button goes through
-            -- love.system.openURL, which Android routes to the default
-            -- browser; G.FUNCS.dualscreen_kofi is defined in install().
-            -- Credit and Ko-fi link on ONE row (text column left, badge
-            -- right): stacked, they made the tab taller than the screen once
-            -- the Text size option enlarged everything.
-            local credit = {
-                n = G.UIT.C, config = { align = "cm", padding = 0.02 },
+            -- Title line at the foot of the tab.
+            nodes[#nodes + 1] = {
+                n = G.UIT.R, config = { align = "cm", padding = 0.04 },
                 nodes = {
-                    { n = G.UIT.R, config = { align = "cm" }, nodes = {
-                        { n = G.UIT.T, config = {
-                            text = "Balatro Dual Screen mod by Rosbean.",
-                            scale = 0.3 * UI_K, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                    { n = G.UIT.C, config = { align = "cm" }, nodes = {
+                        { n = G.UIT.R, config = { align = "cm" }, nodes = {
+                            { n = G.UIT.T, config = {
+                                text = "Balatro Dual Screen mod",
+                                scale = 0.32 * UI_K, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                            } },
                         } },
-                    } },
-                    { n = G.UIT.R, config = { align = "cm" }, nodes = {
-                        { n = G.UIT.T, config = {
-                            text = "Say thanks on Ko-Fi!",
-                            scale = 0.3 * UI_K, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                        { n = G.UIT.R, config = { align = "cm" }, nodes = {
+                            { n = G.UIT.T, config = {
+                                text = "(optimized for the Duo Lite)",
+                                scale = 0.26 * UI_K, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                            } },
                         } },
                     } },
                 },
-            }
-            -- The real Ko-fi badge when its image is available (shipped at
-            -- dualscreen/support_me_on_kofi_dark.png), a styled pill when not.
-            -- A Sprite accepts any {image, px, py} table as its atlas, and a
-            -- single-image "atlas" with cell (0,0) is just the image -- no
-            -- game asset involved. Built fresh per tab open: removing the tab
-            -- destroys the object node's Sprite with it.
-            local badge = settings.kofi_badge()
-            local button
-            if badge then
-                button = { n = G.UIT.C, config = {
-                    align = "cm", padding = 0.03, r = 0.1,
-                    colour = G.C.CLEAR,
-                    button = "dualscreen_kofi",
-                    hover = true,
-                }, nodes = {
-                    { n = G.UIT.O, config = { object = badge } },
-                } }
-            else
-                button = { n = G.UIT.C, config = {
-                    align = "cm", padding = 0.1, r = 0.1,
-                    minw = 3.0, minh = 0.55,
-                    -- The Ko-fi badge's near-black pill.
-                    colour = { 0.09, 0.09, 0.11, 1 },
-                    button = "dualscreen_kofi",
-                    hover = true, shadow = true,
-                }, nodes = {
-                    { n = G.UIT.T, config = {
-                        text = "Support me on Ko-fi",
-                        scale = 0.35, colour = G.C.WHITE, shadow = true,
-                    } },
-                } }
-            end
-            nodes[#nodes + 1] = {
-                n = G.UIT.R,
-                config = { align = "cm", padding = 0.06 },
-                nodes = { credit, { n = G.UIT.C, config = { minw = 0.3 } }, button },
             }
             return {
                 n = G.UIT.ROOT,
