@@ -405,6 +405,73 @@ public class BalatroActivity extends GameActivity {
      * view size (1240x1025 on the Thor), not the display size (1240x1080) --
      * the system bar takes the difference.
      */
+    // ------------------------------------------------------------------
+    // CPU performance hints (Android 12+).
+    //
+    // A steady 60 fps on a mid-range SoC is mostly a frequency problem: the
+    // governor sees a thread that is idle between frames, clocks the cores
+    // down, and the next busy frame then runs slow and misses its vblank --
+    // the irregular stutter of a game that "averages" 60. PerformanceHint is
+    // the platform's answer: the game thread says how long each frame's work
+    // took against its target, and the scheduler sizes CPU frequency (and
+    // core placement) to make the target. Called once per frame from the
+    // LOVE thread, so myTid() below IS the game thread.
+    // ------------------------------------------------------------------
+
+    private static android.os.PerformanceHintManager.Session hintSession;
+    private static boolean hintTried;
+    private static long hintTarget;
+
+    /** LOVE thread, once per frame. Returns true while a hint session is live. */
+    @Keep
+    public static boolean perfHintFromNative(long actualNs, long targetNs) {
+        if (android.os.Build.VERSION.SDK_INT < 31) return false;
+        try {
+            if (!hintTried) {
+                final BalatroActivity self = instance;
+                if (self == null) return false;
+                hintTried = true;
+                try {
+                    // The game thread does the rendering: give it display
+                    // priority, as the platform does for its own UI threads.
+                    android.os.Process.setThreadPriority(
+                            android.os.Process.THREAD_PRIORITY_DISPLAY);
+                } catch (Exception e) {
+                    Log.w(TAG, "game thread priority not raised", e);
+                }
+                android.os.PerformanceHintManager m =
+                        self.getSystemService(android.os.PerformanceHintManager.class);
+                if (m != null && targetNs > 0) {
+                    hintSession = m.createHintSession(
+                            new int[] { android.os.Process.myTid() }, targetNs);
+                    hintTarget = targetNs;
+                }
+                Log.i(TAG, "performance hint session: "
+                        + (hintSession != null ? "on" : "unavailable"));
+            }
+            android.os.PerformanceHintManager.Session sess = hintSession;
+            if (sess == null) return false;
+            if (targetNs > 0 && targetNs != hintTarget) {
+                sess.updateTargetWorkDuration(targetNs);
+                hintTarget = targetNs;
+            }
+            if (actualNs > 0) sess.reportActualWorkDuration(actualNs);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "performance hint failed; disabling", t);
+            hintSession = null;
+            return false;
+        }
+    }
+
+    /** LOVE thread. "shownFps,blitMs" for the in-game FPS counter. */
+    @Keep
+    public static String getCompanionStatsFromNative() {
+        return com.balatro.dualscreen.companion.CompanionProbeView.statShownFps + ","
+                + String.format(java.util.Locale.US, "%.2f",
+                        com.balatro.dualscreen.companion.CompanionProbeView.statBlitMs);
+    }
+
     @Keep
     public static String getCompanionSizeFromNative() {
         final BalatroActivity self = instance;

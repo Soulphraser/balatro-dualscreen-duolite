@@ -266,9 +266,36 @@ local function handle(code)
     return false
 end
 
+--- Hand to the rest of the UI, vertically.
+---
+--- While engaged, vanilla's focus target is deliberately empty (engage()
+--- clears it, so only one selection shows). An up/down press then reaches
+--- Controller:update_focus with no target, and vanilla measures "up" from
+--- wherever G.CURSOR last was -- usually nowhere near the hand -- so up/down
+--- from the hand jumped somewhere arbitrary or did nothing. Seed vanilla's
+--- focus with the card our cursor is on and park the cursor there first; then
+--- vanilla's own nearest-node search starts from the hand, as it does in the
+--- single-screen game, and lands on Play / Discard / Sort or the jokers.
+--- sync_focus takes it from there: focus that left the hand disengages us;
+--- focus that stayed on a hand card is adopted back.
+local function seed_vanilla_focus_from_hand()
+    if not gamepad.engaged or not in_hand_context() then return end
+    local c = G.CONTROLLER
+    local card = gamepad.focused_card()
+    if not c or not card then return end
+    c.focused.target = card
+    if card.states and card.states.focus then card.states.focus.is = true end
+    pcall(c.update_cursor, c)
+    last_vt = card   -- so sync_focus sees a CHANGE when vanilla moves off it
+end
+
 --- love.gamepadpressed route.
 function gamepad.pressed(button)
     log("gamepadpressed " .. tostring(button))
+    if button == "dpup" or button == "dpdown" then
+        seed_vanilla_focus_from_hand()
+        return false   -- vanilla navigates
+    end
     local code =
         (button == "dpleft"  and "left")  or
         (button == "dpright" and "right") or
@@ -314,92 +341,81 @@ function gamepad.released(button)
     return true
 end
 
---- love.keypressed route. This device delivers the D-pad as arrow keys.
-function gamepad.keypressed(key)
-    local code =
-        (key == "left"  and "left")  or
-        (key == "right" and "right") or nil
-    if not code then return false end
-    log("keypressed " .. tostring(key))
-    -- This device's d-pad arrives as arrow keys; same home-input rule as the
-    -- real-button route above.
-    if in_hand_context() then
-        gamepad.engage()
-    end
-    return handle(code)
+--------------------------------------------------------------------------
+-- D-PADS THAT ARE NOT GAMEPAD BUTTONS.
+--
+-- Handheld d-pads reach LOVE three ways, depending on how the vendor wired
+-- the built-in controller: as gamepad dpup/dpdown/... buttons (fine), as
+-- KEYBOARD ARROW KEYS (the AYN Thor; common on Android handhelds), or as a
+-- joystick HAT with no gamepad mapping for it.
+--
+-- Arrow keys were the broken case. In a release build vanilla's
+-- love.keypressed sends every key down the keyboard path, which first calls
+-- set_HID_flags('mouse') (main.lua:141) -- so each d-pad press switched the
+-- game OUT of controller mode, dropped the focused element and showed the
+-- mouse pointer. Only left/right on the hand were ever caught before that,
+-- which is why up/down "did nothing" and menus could not be walked.
+--
+-- All three now become the same thing: a gamepad d-pad press through
+-- love.gamepadpressed, using vanilla's own G.CONTROLLER.keyboard_controller
+-- as the device (controller.lua:86) -- exactly what a debug build does for
+-- WASD (main.lua:139, globals.lua keybind_mapping). Holding repeats through
+-- vanilla's button_hold_update, as for a real d-pad.
+--------------------------------------------------------------------------
+
+local ARROWS = { up = "dpup", down = "dpdown", left = "dpleft", right = "dpright" }
+
+local function typing()
+    return G and G.CONTROLLER and G.CONTROLLER.text_input_hook
 end
 
---- Unconditional axis dump. Runs before ANY gating, because an earlier
---- version sat behind in_hand_context() and logged nothing whenever the player
---- was not already in a dealt hand -- which is exactly when you are trying to
---- discover the mapping.
-function gamepad.dump_axes()
-    if not gamepad.DEBUG then return end
-
-    -- HEARTBEAT. Logs once a second no matter what, so "no output" can be told
-    -- apart from "this function is never called" -- which is the ambiguity that
-    -- has cost several rounds here.
-    local t = love.timer.getTime()
-    if not gamepad._hb or t - gamepad._hb > 1.0 then
-        gamepad._hb = t
-        local src = "none"
-        local pad0 = G and G.CONTROLLER and G.CONTROLLER.GAMEPAD and G.CONTROLLER.GAMEPAD.object
-        if pad0 then src = "CONTROLLER.GAMEPAD.object" end
-        if not pad0 then
-            for _, j in ipairs(love.joystick and love.joystick.getJoysticks() or {}) do
-                if j:isGamepad() then pad0 = j; src = "getJoysticks fallback" break end
-            end
-        end
-        local lx = "n/a"
-        if pad0 and pad0.getGamepadAxis then
-            local okx, v = pcall(pad0.getGamepadAxis, pad0, "leftx")
-            if okx then lx = string.format("%.2f", v) end
-        end
-        log(("HB pad=%s src=%s leftx=%s hand=%s active=%s")
-            :format(tostring(pad0 ~= nil), src, lx,
-                    tostring(in_hand_context()), tostring(DS and DS.active)))
+--- love.keypressed / keyreleased route. Returns true if consumed.
+function gamepad.key(key, down)
+    local b = ARROWS[key]
+    if not b or typing() then return false end
+    local kbd = G and G.CONTROLLER and G.CONTROLLER.keyboard_controller
+    if not kbd then return false end
+    log((down and "key " or "keyup ") .. key .. " -> " .. b)
+    if down then
+        love.gamepadpressed(kbd, b)
+    else
+        love.gamepadreleased(kbd, b)
     end
+    return true
+end
 
-    local pad = G and G.CONTROLLER and G.CONTROLLER.GAMEPAD and G.CONTROLLER.GAMEPAD.object
-    if not pad then
-        for _, j in ipairs(love.joystick and love.joystick.getJoysticks() or {}) do
-            if j:isGamepad() then pad = j break end
-        end
+-- Kept for callers of the old name.
+function gamepad.keypressed(key) return gamepad.key(key, true) end
+
+local HAT = {
+    u = { "dpup" }, d = { "dpdown" }, l = { "dpleft" }, r = { "dpright" },
+    lu = { "dpleft", "dpup" }, ru = { "dpright", "dpup" },
+    ld = { "dpleft", "dpdown" }, rd = { "dpright", "dpdown" },
+    c = {},
+}
+local hat_down = {}   -- [joystick] = { [button] = true }
+
+--- love.joystickhat route, for d-pads exposed as a hat that SDL's gamepad
+--- layer does not already turn into dp buttons (if it does, the hat is
+--- ignored here, or every press would count twice).
+function gamepad.hat(joystick, hat, dir)
+    if not joystick then return false end
+    local ok, mapped = pcall(function()
+        return joystick:isGamepad()
+            and (joystick:getGamepadMappingString() or ""):find("dpup:", 1, true) ~= nil
+    end)
+    if ok and mapped then return false end
+    local want = {}
+    for _, b in ipairs(HAT[dir] or {}) do want[b] = true end
+    local cur = hat_down[joystick] or {}
+    hat_down[joystick] = cur
+    for b in pairs(cur) do
+        if not want[b] then cur[b] = nil; love.gamepadreleased(joystick, b) end
     end
-    if not pad then return end
-
-        local moved, parts = false, {}
-        local n = pad.getAxisCount and pad:getAxisCount() or 0
-        for i = 1, n do
-            local okr, v = pcall(pad.getAxis, pad, i)
-            if okr and type(v) == "number" then
-                if math.abs(v) > 0.5 then moved = true end
-                parts[#parts + 1] = ("raw%d=%.2f"):format(i, v)
-            end
-        end
-        for _, nm in ipairs({ "leftx", "lefty", "rightx", "righty",
-                              "triggerleft", "triggerright" }) do
-            local okn, v = pcall(pad.getGamepadAxis, pad, nm)
-            if okn and type(v) == "number" then
-                if math.abs(v) > 0.5 then moved = true end
-                parts[#parts + 1] = ("%s=%.2f"):format(nm, v)
-            end
-        end
-        local hats = {}
-        local hn = pad.getHatCount and pad:getHatCount() or 0
-        for i = 1, hn do
-            local okh, h = pcall(pad.getHat, pad, i)
-            if okh then
-                hats[#hats + 1] = ("hat%d=%s"):format(i, tostring(h))
-                if h and h ~= "c" then moved = true end
-            end
-        end
-        if moved and (not gamepad._last_dump or
-                      love.timer.getTime() - gamepad._last_dump > 0.4) then
-            gamepad._last_dump = love.timer.getTime()
-            log("AXES " .. table.concat(parts, " ") ..
-                (#hats > 0 and ("  " .. table.concat(hats, " ")) or ""))
-        end
+    for b in pairs(want) do
+        if not cur[b] then cur[b] = true; love.gamepadpressed(joystick, b) end
+    end
+    return true
 end
 
 --- The analog stick needs no polling here any more.

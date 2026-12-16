@@ -123,6 +123,18 @@ public class CompanionProbeView extends View {
      * smooth; at 100% src == dst and the filter is a no-op.
      */
     private final Paint blitPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+
+    // Live figures for the in-game FPS counter (Options > Settings > Dual
+    // Screen > Show FPS counter). "Shown" counts frames this view actually
+    // drew, which is what the player sees on the lower screen -- it can be
+    // lower than what LOVE sent if the UI thread falls behind and blits get
+    // coalesced. Static and volatile: read from the LOVE thread via JNI.
+    public static volatile int statShownFps = 0;
+    public static volatile float statBlitMs = 0f;
+    private long statWindowStart = 0;
+    private int statShown = 0;
+    private long statBlitNs = 0;
+    private int statBlits = 0;
     private long blitTotalNs, blitCount;
     private final Rect frameSrc = new Rect();
     private final Rect frameDst = new Rect();
@@ -192,7 +204,10 @@ public class CompanionProbeView extends View {
     }
 
     private void countBlit(long t0, int w, int h) {
-        blitTotalNs += SystemClock.elapsedRealtimeNanos() - t0;
+        long spent = SystemClock.elapsedRealtimeNanos() - t0;
+        statBlitNs += spent;
+        statBlits++;
+        blitTotalNs += spent;
         blitCount++;
         // Every ~20 s at the push rate; the old every-30 cadence was the
         // loudest thing in logcat by far.
@@ -201,6 +216,21 @@ public class CompanionProbeView extends View {
                     "java blit: n=%d mean=%.2f ms (%dx%d, %d KiB/frame)",
                     blitCount, (blitTotalNs / (double) blitCount) / 1e6,
                     w, h, w * h * 4 / 1024));
+        }
+    }
+
+    private void countShown() {
+        long now = SystemClock.elapsedRealtime();
+        if (statWindowStart == 0) statWindowStart = now;
+        statShown++;
+        long span = now - statWindowStart;
+        if (span >= 1000) {
+            statShownFps = Math.round(statShown * 1000f / span);
+            statBlitMs = statBlits > 0 ? (statBlitNs / (float) statBlits) / 1e6f : 0f;
+            statShown = 0;
+            statBlits = 0;
+            statBlitNs = 0;
+            statWindowStart = now;
         }
     }
 
@@ -428,6 +458,7 @@ public class CompanionProbeView extends View {
         if (frame != null && !frame.isRecycled()) {
             frameDst.set(0, 0, w, h);
             c.drawBitmap(frame, frameSrc, frameDst, blitPaint);
+            countShown();
             // No optimistic outline. The round trip measures 3-7 ms and the
             // local feedback was insurance rather than necessity; LOVE renders
             // the game's own selection lift on screen 2, so

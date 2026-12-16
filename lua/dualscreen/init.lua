@@ -122,7 +122,7 @@ end
 local function hook(name, fn)
     local orig = love[name]
     love[name] = function(a, b, ...)
-        local ok, consumed = pcall(fn, a, b)
+        local ok, consumed = pcall(fn, a, b, ...)
         if ok and consumed then return end
         if orig then return orig(a, b, ...) end
     end
@@ -135,7 +135,9 @@ hook("textinput", function(text) return keyboard.textinput(text) end)
 
 hook("gamepadpressed", function(_joystick, button) return gamepad.pressed(button) end)
 hook("gamepadreleased", function(_joystick, button) return gamepad.released(button) end)
-hook("keypressed",     function(key)               return gamepad.keypressed(key) end)
+hook("keypressed",     function(key)               return gamepad.key(key, true) end)
+hook("keyreleased",    function(key)               return gamepad.key(key, false) end)
+hook("joystickhat",    function(joystick, hat, dir) return gamepad.hat(joystick, hat, dir) end)
 -- Hooked LAST so it is checked FIRST: while the soft keyboard is up it must
 -- consume the keypressed twin of each character before anything else sees it.
 hook("keypressed",     function(key)               return keyboard.keypressed(key) end)
@@ -1157,6 +1159,7 @@ local function readback_and_push(slot, cw, ch)
         if not bridge.push_pixels_data(img, cw, ch) then
             bridge.push_pixels(img:getString(), cw, ch)
         end
+        perf.note_panel_push()
         if img.release then img:release() end
     end)
     if not okp then
@@ -1310,7 +1313,10 @@ function love.draw()
     pcall(led.reconcile)
 
     panel_frame()
+    pcall(perf.prewarm_shaders)
     perf.frame_end()
+    -- After frame_end on purpose: the counter measures the game, not itself.
+    pcall(perf.draw_overlay)
 end
 
 DS.log("overlay loaded, version " .. DS.VERSION)

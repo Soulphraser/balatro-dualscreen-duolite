@@ -169,6 +169,28 @@ function bridge.leds_available()
     return ok and res and true or false
 end
 
+--- Lower-screen figures for the FPS counter: frames the companion view drew
+--- in the last second, and the mean UI-thread blit cost in ms. nil, nil on a
+--- native module without panel_stats or with no companion.
+function bridge.panel_stats()
+    if not ds or not ds.panel_stats then return nil end
+    local ok, s = pcall(ds.panel_stats)
+    if not ok or type(s) ~= "string" then return nil end
+    local fps, ms = s:match("^(%d+),([%d%.]+)$")
+    return tonumber(fps), tonumber(ms)
+end
+
+--- Report a frame's CPU work to Android's performance-hint API. Returns true
+--- while the hint session is live (Android 12+ with the native module).
+local hint_dead = false
+function bridge.perf_hint(actual_s, target_s)
+    if hint_dead or not ds or not ds.perf_hint then return false end
+    local ok, res = pcall(ds.perf_hint, math.floor(actual_s * 1e9),
+                          math.floor(target_s * 1e9))
+    if not ok then hint_dead = true return false end
+    return res and true or false
+end
+
 --- Is a companion Presentation currently up? This is what DS.active tracks.
 function bridge.companion_showing()
     if not ds then

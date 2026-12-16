@@ -476,7 +476,70 @@ static int l_leds_available(lua_State *L) {
     return 1;
 }
 
+/*
+ * dsbridge.panel_stats() -> string? "shownFps,blitMs"
+ *
+ * For the in-game FPS counter: how many frames per second the companion view
+ * actually drew, and what each blit cost on the UI thread.
+ */
+static jmethodID s_mid_getCompanionStatsFromNative = NULL;
+
+static int l_panel_stats(lua_State *L) {
+    ds_ctx c;
+    if (!ds_ctx_acquire(&c)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    int pushed = 0;
+    jmethodID mid = ds_mid(&c, &s_mid_getCompanionStatsFromNative,
+                           "getCompanionStatsFromNative", "()Ljava/lang/String;");
+    if (mid != NULL) {
+        jstring js = (jstring) (*c.env)->CallStaticObjectMethod(c.env, c.clazz, mid);
+        if (js != NULL) {
+            const char *str = (*c.env)->GetStringUTFChars(c.env, js, NULL);
+            if (str != NULL) {
+                lua_pushstring(L, str);
+                (*c.env)->ReleaseStringUTFChars(c.env, js, str);
+                pushed = 1;
+            }
+            (*c.env)->DeleteLocalRef(c.env, js);
+        }
+    }
+    ds_ctx_release(&c);
+    if (!pushed) lua_pushnil(L);
+    return 1;
+}
+
+/*
+ * dsbridge.perf_hint(actual_ns, target_ns) -> boolean
+ *
+ * Report one frame's CPU work to Android's PerformanceHintManager (API 31+).
+ * True while a hint session is live.
+ */
+static jmethodID s_mid_perfHintFromNative = NULL;
+
+static int l_perf_hint(lua_State *L) {
+    jlong actual = (jlong) luaL_checknumber(L, 1);
+    jlong target = (jlong) luaL_checknumber(L, 2);
+    ds_ctx c;
+    if (!ds_ctx_acquire(&c)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    int ok = 0;
+    jmethodID mid = ds_mid(&c, &s_mid_perfHintFromNative,
+                           "perfHintFromNative", "(JJ)Z");
+    if (mid != NULL) {
+        ok = (*c.env)->CallStaticBooleanMethod(c.env, c.clazz, mid, actual, target) ? 1 : 0;
+    }
+    ds_ctx_release(&c);
+    lua_pushboolean(L, ok);
+    return 1;
+}
+
 static const luaL_Reg dsbridge_lib[] = {
+    { "perf_hint", l_perf_hint },
+    { "panel_stats", l_panel_stats },
     { "leds_available", l_leds_available },
     { "panel_size", l_panel_size },
     { "push_pixels", l_push_pixels },

@@ -56,14 +56,83 @@ perf.bg_lite = nil   -- our reduced-iteration build of it, or nil
 local frame_start = 0
 perf.last_cost = 0        -- seconds of CPU work in the last update+draw
 
-function perf.frame_begin()
-    frame_start = love.timer.getTime()
+-- Rolling half-second window, published to perf.stats for the counter and
+-- used by the pacing heuristic. Plain numbers only: nothing here allocates
+-- per frame.
+local win = {
+    t0 = 0, last = 0, n = 0, sum = 0, max = 0, drops = 0,
+    cost = 0, present = 0, present_n = 0, gc = 0, pushes = 0,
+}
+perf.stats = {
+    fps = 0, avg_ms = 0, max_ms = 0, drops = 0, cpu_ms = 0,
+    present_ms = 0, gc_ms = 0, panel_sent = 0, heap_mb = 0,
+}
+perf.vsync_paced = nil    -- nil until measured
+
+local DROP_S = 1.5 / 60   -- a frame longer than this showed twice on a 60 Hz panel
+
+local function publish(now)
+    local span = now - win.t0
+    local st = perf.stats
+    if win.n > 0 and span > 0 then
+        st.fps     = win.n / span
+        st.avg_ms  = win.sum / win.n * 1000
+        st.max_ms  = win.max * 1000
+        st.drops   = win.drops / span
+        st.cpu_ms  = win.cost / win.n * 1000
+        st.gc_ms   = win.gc / win.n * 1000
+        st.panel_sent = win.pushes / span
+    end
+    st.present_ms = win.present_n > 0 and (win.present / win.present_n * 1000) or 0
+    st.heap_mb = collectgarbage("count") / 1024
+    -- Is the swap the clock? With vsync working, a frame that finished early
+    -- waits inside present(); a loop that never waits there and still runs
+    -- past the panel rate is not being held by vsync at all.
+    if win.present_n > 10 then
+        if st.present_ms > 1.0 then
+            perf.vsync_paced = true
+        elseif st.fps > 62 then
+            perf.vsync_paced = false
+        end
+    end
+    win.t0, win.n, win.sum, win.max, win.drops = now, 0, 0, 0, 0
+    win.cost, win.present, win.present_n, win.gc, win.pushes = 0, 0, 0, 0, 0
 end
+
+function perf.frame_begin()
+    local now = love.timer.getTime()
+    if win.last > 0 then
+        local dt = now - win.last
+        win.n = win.n + 1
+        win.sum = win.sum + dt
+        if dt > win.max then win.max = dt end
+        if dt > DROP_S then win.drops = win.drops + 1 end
+    else
+        win.t0 = now
+    end
+    win.last = now
+    frame_start = now
+    if now - win.t0 >= 0.5 then publish(now) end
+end
+
+perf.hint_live = false
+local hint_bridge = nil
 
 function perf.frame_end()
     if frame_start > 0 then
         perf.last_cost = love.timer.getTime() - frame_start
+        win.cost = win.cost + perf.last_cost
+        -- Tell Android how long this frame's work took against a 60 fps
+        -- target (or the cap, if uncapped), so the CPU is clocked to make it.
+        hint_bridge = hint_bridge or require("dualscreen.bridge")
+        local cap = (G and G.FPS_CAP) or 60
+        if cap > 66 and cap < 1000 then cap = cap else cap = 60 end
+        perf.hint_live = hint_bridge.perf_hint(perf.last_cost, 1 / cap)
     end
+end
+
+function perf.note_panel_push()
+    win.pushes = win.pushes + 1
 end
 
 --------------------------------------------------------------------------
@@ -123,8 +192,12 @@ function perf.fps_cap()
     local rr = display_refresh()
     if settings.fps60() then
         -- vsync on a ~60 Hz panel already locks 60; the cap only has to keep
-        -- the loop from free-running if present() ever returns early.
-        if vsync ~= 0 and rr > 0 and rr <= 61 then
+        -- the loop from free-running if present() ever returns early. That
+        -- assumption is CHECKED (perf.vsync_paced, from how long present()
+        -- blocks): if the swap turns out not to wait, the loop would render
+        -- ~66 fps into a 60 Hz panel and drop a frame every ~10 -- a steady
+        -- judder -- so fall back to the plain 60 cap.
+        if vsync ~= 0 and rr > 0 and rr <= 61 and perf.vsync_paced ~= false then
             return 66
         end
         return 60
@@ -299,20 +372,186 @@ end
 
 --------------------------------------------------------------------------
 
+--------------------------------------------------------------------------
+-- FPS counter (Options > Settings > Dual Screen > Show FPS counter).
+--
+-- Drawn last, straight onto the top screen's backbuffer after the CRT pass,
+-- so it is never curved, scanlined or scaled by the render-scale option. The
+-- text is rebuilt twice a second, not per frame.
+--------------------------------------------------------------------------
+
+local counter_font, counter_text, counter_at = nil, nil, -1
+local panel_shown, panel_blit = nil, nil
+
+local function build_counter_text()
+    local st = perf.stats
+    local pacing = perf.vsync_paced == true and "vsync"
+                   or (perf.vsync_paced == false and "timer" or "?")
+    local lines = {
+        ("%d FPS   %.1f ms   worst %.1f ms"):format(st.fps + 0.5, st.avg_ms, st.max_ms),
+        ("dropped %.0f/s   cpu %.1f ms   gc %.2f ms"):format(st.drops, st.cpu_ms, st.gc_ms),
+        ("pacing %s (present waits %.1f ms)   cpu boost %s")
+            :format(pacing, st.present_ms, perf.hint_live and "on" or "off"),
+    }
+    if DS and DS.companion_present then
+        local shown = panel_shown and ("%d"):format(panel_shown) or "?"
+        local blit = panel_blit and ("%.1f ms"):format(panel_blit) or "?"
+        lines[#lines + 1] = ("lower: sent %.0f/s  shown %s/s  blit %s")
+                            :format(st.panel_sent, shown, blit)
+    end
+    lines[#lines + 1] = ("Lua heap %.0f MB"):format(st.heap_mb)
+    return table.concat(lines, "\n")
+end
+
+function perf.draw_overlay()
+    if not settings.fps_counter() then return end
+    local now = love.timer.getTime()
+    if not counter_text or now - counter_at >= 0.5 then
+        counter_at = now
+        if DS and DS.companion_present then
+            local ok, a, b = pcall(function()
+                return require("dualscreen.bridge").panel_stats()
+            end)
+            if ok then panel_shown, panel_blit = a, b end
+        end
+        counter_text = build_counter_text()
+    end
+    if not counter_font then
+        local ok, f = pcall(love.graphics.newFont, 14)
+        if not ok then return end
+        counter_font = f
+    end
+    love.graphics.push("all")
+    love.graphics.origin()
+    love.graphics.setCanvas()
+    love.graphics.setShader()
+    love.graphics.setFont(counter_font)
+    local _, lines = counter_font:getWrap(counter_text, 10000)
+    local w = 0
+    for _, l in ipairs(lines) do
+        local lw = counter_font:getWidth(l)
+        if lw > w then w = lw end
+    end
+    local h = #lines * counter_font:getHeight()
+    local pad = 4
+    local x = love.graphics.getWidth() - w - pad * 3
+    local y = pad
+    love.graphics.setColor(0, 0, 0, 0.65)
+    love.graphics.rectangle("fill", x - pad, y - pad, w + pad * 2, h + pad * 2, 3, 3)
+    local fps = perf.stats.fps
+    if fps >= 57 then
+        love.graphics.setColor(0.6, 1, 0.6, 1)
+    elseif fps >= 45 then
+        love.graphics.setColor(1, 0.9, 0.4, 1)
+    else
+        love.graphics.setColor(1, 0.5, 0.5, 1)
+    end
+    love.graphics.print(counter_text, x, y)
+    love.graphics.pop()
+end
+
+--------------------------------------------------------------------------
+-- Shader warm-up.
+--
+-- Mobile GL drivers (Adreno included) often finish compiling a program only
+-- at its FIRST DRAW, not at link time. Balatro loads every shader at start-up
+-- but most are first drawn mid-game -- the first foil, holo, polychrome or
+-- negative card, the first dissolve -- and that first draw stalls the frame
+-- while the driver compiles: a one-off hitch exactly when something flashy
+-- happens. Drawing one pixel with each shader during the first frames moves
+-- that cost to loading, where nobody sees it.
+--------------------------------------------------------------------------
+
+local prewarmed = false
+
+function perf.prewarm_shaders()
+    if prewarmed or not G or not G.SHADERS then return end
+    prewarmed = true
+    local ok, c = pcall(love.graphics.newCanvas, 4, 4, { dpiscale = 1 })
+    if not ok or not c then return end
+    love.graphics.push("all")
+    love.graphics.origin()
+    love.graphics.setCanvas(c)
+    local n = 0
+    for _, sh in pairs(G.SHADERS) do
+        if pcall(love.graphics.setShader, sh) then
+            pcall(love.graphics.rectangle, "fill", 0, 0, 2, 2)
+            n = n + 1
+        end
+    end
+    if perf.bg_lite then
+        pcall(love.graphics.setShader, perf.bg_lite)
+        pcall(love.graphics.rectangle, "fill", 0, 0, 2, 2)
+    end
+    love.graphics.pop()
+    c:release()
+    DS.log("perf: warmed " .. n .. " shaders")
+end
+
+--------------------------------------------------------------------------
+-- Text size (Options > Settings > Dual Screen > Text size).
+--
+-- Every piece of Balatro text -- UI labels (engine/ui.lua:143), DynaText
+-- (engine/text.lua:115), card descriptions -- is sized by the language's
+-- font table's FONTSCALE (game.lua:969-977). Scaling that one number enlarges
+-- all of it, and because UI boxes are laid out FROM their text, the menus
+-- grow to fit rather than text spilling out of them.
+--
+-- Applied when the game sets its language -- at start-up, and on a language
+-- change -- not live: a box laid out at one size and drawn at another would
+-- overflow until rebuilt, and the HUD is only rebuilt with a new run.
+--------------------------------------------------------------------------
+
+function perf.apply_text_scale()
+    if not G or type(G.FONTS) ~= "table" then return end
+    local m = settings.text_scale()
+    for _, f in ipairs(G.FONTS) do
+        if type(f) == "table" and type(f.FONTSCALE) == "number" then
+            f._ds_base = f._ds_base or f.FONTSCALE
+            f.FONTSCALE = f._ds_base * m
+        end
+    end
+    if m ~= 1 then DS.log(("perf: text scale %.2f"):format(m)) end
+end
+
 function perf.reconcile()
     pcall(reconcile_top_scale)
     pcall(reconcile_shader)
 end
 
 function perf.install()
+    if Game and Game.set_language then
+        local orig_set_language = Game.set_language
+        function Game:set_language(...)
+            local r = orig_set_language(self, ...)
+            pcall(perf.apply_text_scale)
+            return r
+        end
+    end
+
     pcall(install_shader_variants)
     pcall(install_fast_bg)
+
+    -- Time the swap: how long present() waits tells whether vsync is what
+    -- paces the loop (see perf.fps_cap and the counter).
+    if love.graphics and love.graphics.present then
+        local orig_present = love.graphics.present
+        love.graphics.present = function(...)
+            local t = love.timer.getTime()
+            orig_present(...)
+            win.present = win.present + (love.timer.getTime() - t)
+            win.present_n = win.present_n + 1
+        end
+    end
 
     if type(nuGC) == "function" then
         local orig_nuGC = nuGC
         function nuGC(time_budget, memory_ceiling, disable_otherwise)
-            return orig_nuGC(perf.gc_budget(time_budget), memory_ceiling,
-                             disable_otherwise)
+            local t = love.timer.getTime()
+            local r = orig_nuGC(perf.gc_budget(time_budget), memory_ceiling,
+                                disable_otherwise)
+            win.gc = win.gc + (love.timer.getTime() - t)
+            return r
         end
         DS.log("perf: wrapped nuGC")
     end

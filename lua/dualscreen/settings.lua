@@ -54,6 +54,12 @@ function settings.enabled()
     if G.SETTINGS.dualscreen_top_res == nil then
         G.SETTINGS.dualscreen_top_res = 1         -- 100%
     end
+    if G.SETTINGS.dualscreen_text_scale == nil then
+        G.SETTINGS.dualscreen_text_scale = 1      -- 100%
+    end
+    if G.SETTINGS.dualscreen_fps_counter == nil then
+        G.SETTINGS.dualscreen_fps_counter = false
+    end
     if G.SETTINGS.dualscreen_panel_hz == nil then
         G.SETTINGS.dualscreen_panel_hz = 1        -- 60 Hz
     end
@@ -103,6 +109,8 @@ settings.BOTTOM_RES = { 1.0, 0.75, 0.5 }
 settings.BOTTOM_RES_LABELS = { "100%", "75%", "50%" }
 settings.TOP_RES = { 1.0, 0.85, 0.75 }
 settings.TOP_RES_LABELS = { "100%", "85%", "75%" }
+settings.TEXT_SCALE = { 1.0, 1.1, 1.2, 1.3 }
+settings.TEXT_SCALE_LABELS = { "100%", "110%", "120%", "130%" }
 settings.PANEL_HZ = { 60, 30 }
 settings.PANEL_HZ_LABELS = { "60 Hz", "30 Hz" }
 
@@ -132,6 +140,18 @@ end
 function settings.top_scale()
     return pick(settings.TOP_RES,
                 G and G.SETTINGS and G.SETTINGS.dualscreen_top_res, 1.0)
+end
+
+--- Multiplier on every font's size. Read when the game sets its language,
+--- i.e. at start-up -- see perf.apply_text_scale for why not live.
+function settings.text_scale()
+    return pick(settings.TEXT_SCALE,
+                G and G.SETTINGS and G.SETTINGS.dualscreen_text_scale, 1.0)
+end
+
+--- Draw the performance counter in the top screen's corner.
+function settings.fps_counter()
+    return G and G.SETTINGS and G.SETTINGS.dualscreen_fps_counter and true or false
 end
 
 --- How often the lower panel is refreshed.
@@ -325,6 +345,10 @@ function settings.install()
         G.SETTINGS.dualscreen_top_res = args.to_key
         settings.on_change()
     end
+    G.FUNCS.dualscreen_cycle_text_scale = function(args)
+        G.SETTINGS.dualscreen_text_scale = args.to_key
+        settings.on_change()
+    end
     G.FUNCS.dualscreen_cycle_panel_hz = function(args)
         G.SETTINGS.dualscreen_panel_hz = args.to_key
         settings.on_change()
@@ -432,27 +456,40 @@ function settings.install()
                     callback = settings.on_change,
                 }),
                 create_toggle({
+                    label = "Show FPS counter",
+                    ref_table = G.SETTINGS,
+                    ref_value = "dualscreen_fps_counter",
+                    callback = settings.on_change,
+                }),
+                create_toggle({
                     label = "Fast background",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_fast_bg",
                     callback = settings.on_change,
                 }),
                 create_option_cycle({
-                    w = 4, scale = 0.7,
+                    w = 4, scale = 0.62,
                     label = "Lower screen resolution",
                     options = settings.BOTTOM_RES_LABELS,
                     current_option = G.SETTINGS.dualscreen_bottom_res or 2,
                     opt_callback = "dualscreen_cycle_bottom_res",
                 }),
                 create_option_cycle({
-                    w = 4, scale = 0.7,
+                    w = 4, scale = 0.62,
                     label = "Upper screen resolution",
                     options = settings.TOP_RES_LABELS,
                     current_option = G.SETTINGS.dualscreen_top_res or 1,
                     opt_callback = "dualscreen_cycle_top_res",
                 }),
                 create_option_cycle({
-                    w = 4, scale = 0.7,
+                    w = 4, scale = 0.62,
+                    label = "Text size (applies on restart)",
+                    options = settings.TEXT_SCALE_LABELS,
+                    current_option = G.SETTINGS.dualscreen_text_scale or 1,
+                    opt_callback = "dualscreen_cycle_text_scale",
+                }),
+                create_option_cycle({
+                    w = 4, scale = 0.62,
                     label = "Lower screen refresh",
                     options = settings.PANEL_HZ_LABELS,
                     current_option = G.SETTINGS.dualscreen_panel_hz or 1,
@@ -471,23 +508,23 @@ function settings.install()
             -- Credit and a Ko-fi link. The button goes through
             -- love.system.openURL, which Android routes to the default
             -- browser; G.FUNCS.dualscreen_kofi is defined in install().
-            nodes[#nodes + 1] = {
-                n = G.UIT.R,
-                config = { align = "cm", padding = 0.06 },
+            -- Credit and Ko-fi link on ONE row (text column left, badge
+            -- right): stacked, they made the tab taller than the screen once
+            -- the Text size option enlarged everything.
+            local credit = {
+                n = G.UIT.C, config = { align = "cm", padding = 0.02 },
                 nodes = {
-                    { n = G.UIT.T, config = {
-                        text = "Balatro Dual Screen mod by Rosbean.",
-                        scale = 0.3, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                    { n = G.UIT.R, config = { align = "cm" }, nodes = {
+                        { n = G.UIT.T, config = {
+                            text = "Balatro Dual Screen mod by Rosbean.",
+                            scale = 0.3, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                        } },
                     } },
-                },
-            }
-            nodes[#nodes + 1] = {
-                n = G.UIT.R,
-                config = { align = "cm" },
-                nodes = {
-                    { n = G.UIT.T, config = {
-                        text = "If you want to say thank you, feel free to support me on Ko-Fi!",
-                        scale = 0.3, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                    { n = G.UIT.R, config = { align = "cm" }, nodes = {
+                        { n = G.UIT.T, config = {
+                            text = "Say thanks on Ko-Fi!",
+                            scale = 0.3, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                        } },
                     } },
                 },
             }
@@ -498,42 +535,36 @@ function settings.install()
             -- game asset involved. Built fresh per tab open: removing the tab
             -- destroys the object node's Sprite with it.
             local badge = settings.kofi_badge()
+            local button
             if badge then
-                nodes[#nodes + 1] = {
-                    n = G.UIT.R,
-                    config = { align = "cm", padding = 0.08 },
-                    nodes = {
-                        { n = G.UIT.R, config = {
-                            align = "cm", padding = 0.03, r = 0.1,
-                            colour = G.C.CLEAR,
-                            button = "dualscreen_kofi",
-                            hover = true,
-                        }, nodes = {
-                            { n = G.UIT.O, config = { object = badge } },
-                        } },
-                    },
-                }
+                button = { n = G.UIT.C, config = {
+                    align = "cm", padding = 0.03, r = 0.1,
+                    colour = G.C.CLEAR,
+                    button = "dualscreen_kofi",
+                    hover = true,
+                }, nodes = {
+                    { n = G.UIT.O, config = { object = badge } },
+                } }
             else
-                nodes[#nodes + 1] = {
-                    n = G.UIT.R,
-                    config = { align = "cm", padding = 0.08 },
-                    nodes = {
-                        { n = G.UIT.R, config = {
-                            align = "cm", padding = 0.12, r = 0.1,
-                            minw = 3.4, minh = 0.7,
-                            -- The Ko-fi badge's near-black pill.
-                            colour = { 0.09, 0.09, 0.11, 1 },
-                            button = "dualscreen_kofi",
-                            hover = true, shadow = true,
-                        }, nodes = {
-                            { n = G.UIT.T, config = {
-                                text = "Support me on Ko-fi",
-                                scale = 0.4, colour = G.C.WHITE, shadow = true,
-                            } },
-                        } },
-                    },
-                }
+                button = { n = G.UIT.C, config = {
+                    align = "cm", padding = 0.1, r = 0.1,
+                    minw = 3.0, minh = 0.55,
+                    -- The Ko-fi badge's near-black pill.
+                    colour = { 0.09, 0.09, 0.11, 1 },
+                    button = "dualscreen_kofi",
+                    hover = true, shadow = true,
+                }, nodes = {
+                    { n = G.UIT.T, config = {
+                        text = "Support me on Ko-fi",
+                        scale = 0.35, colour = G.C.WHITE, shadow = true,
+                    } },
+                } }
             end
+            nodes[#nodes + 1] = {
+                n = G.UIT.R,
+                config = { align = "cm", padding = 0.06 },
+                nodes = { credit, { n = G.UIT.C, config = { minw = 0.3 } }, button },
+            }
             return {
                 n = G.UIT.ROOT,
                 config = { align = "cm", padding = 0.05, colour = G.C.CLEAR },
