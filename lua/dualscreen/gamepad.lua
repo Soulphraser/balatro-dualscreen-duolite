@@ -315,21 +315,89 @@ local dp_latch = { dpleft = false, dpright = false, dpup = false, dpdown = false
 
 local function on(b) return dp_held[b] or dp_latch[b] end
 
+-- POLLED state, read straight from the hardware once per frame. Events alone
+-- proved unreliable on the Duo Lite: in menus its d-pad never moved anything,
+-- so whatever route its presses take, it is not the one the event hooks see.
+-- Polling every source a d-pad can appear as -- gamepad dp buttons, joystick
+-- hats, arrow keys -- does not care how the OS delivers them.
+local polled = { dpleft = false, dpright = false, dpup = false, dpdown = false }
+local sticks, sticks_at = {}, -1
+
+local HAT_BITS = {
+    u = "dpup", d = "dpdown", l = "dpleft", r = "dpright",
+}
+
+local function poll_hardware()
+    for b in pairs(polled) do polled[b] = false end
+    local now = love.timer.getTime()
+    if now - sticks_at > 1.0 then
+        sticks = love.joystick and love.joystick.getJoysticks() or {}
+        sticks_at = now
+    end
+    for i = 1, #sticks do
+        local js = sticks[i]
+        local ok = pcall(function()
+            if not js:isConnected() then return end
+            if js:isGamepad() then
+                for b in pairs(polled) do
+                    if js:isGamepadDown(b) then polled[b] = true end
+                end
+            end
+            for h = 1, js:getHatCount() do
+                local dir = js:getHat(h)
+                if dir and dir ~= "c" then
+                    for ch in dir:gmatch(".") do
+                        local b = HAT_BITS[ch]
+                        if b then polled[b] = true end
+                    end
+                end
+            end
+        end)
+        if not ok then sticks_at = -1 end
+    end
+    if love.keyboard and not (G and G.CONTROLLER and G.CONTROLLER.text_input_hook) then
+        if love.keyboard.isDown("up") then polled.dpup = true end
+        if love.keyboard.isDown("down") then polled.dpdown = true end
+        if love.keyboard.isDown("left") then polled.dpleft = true end
+        if love.keyboard.isDown("right") then polled.dpright = true end
+    end
+end
+
+--- Put the controller into button mode with a gamepad object attached.
+--- Vanilla's update_axis indexes GAMEPAD.object unguarded whenever
+--- HID.controller is set, and a d-pad press we swallowed never ran the
+--- set_gamepad vanilla's own gamepadpressed would have -- after a touch the
+--- object is nil and the next update would crash.
+local function ensure_controller(c, joystick)
+    if not c or not c.HID then return end
+    if not c.GAMEPAD.object then
+        local js = (type(joystick) == "userdata") and joystick or nil
+        if not js then
+            for i = 1, #sticks do
+                local okg, isg = pcall(function() return sticks[i]:isGamepad() end)
+                if okg and isg then js = sticks[i] break end
+            end
+        end
+        pcall(c.set_gamepad, c, js or c.keyboard_controller)
+    end
+    if not c.HID.controller and c.set_HID_flags then
+        pcall(c.set_HID_flags, c, "button")
+    end
+end
+
 local function dpad_xy()
-    local x = (on("dpright") and 1 or 0) - (on("dpleft") and 1 or 0)
-    local y = (on("dpdown") and 1 or 0) - (on("dpup") and 1 or 0)
+    local function o(b) return on(b) or polled[b] end
+    local x = (o("dpright") and 1 or 0) - (o("dpleft") and 1 or 0)
+    local y = (o("dpdown") and 1 or 0) - (o("dpup") and 1 or 0)
     return x, y
 end
 
-local function dpad_set(button, down)
+local function dpad_set(button, down, joystick)
     dp_held[button] = down
     if down then dp_latch[button] = true end
     log((down and "dpad down " or "dpad up ") .. button)
-    local c = G and G.CONTROLLER
     -- update_axis only runs while the HID is a controller.
-    if down and c and c.HID and not c.HID.controller and c.set_HID_flags then
-        pcall(c.set_HID_flags, c, "button")
-    end
+    if down then ensure_controller(G and G.CONTROLLER, joystick) end
     return true
 end
 
@@ -368,6 +436,22 @@ end
 function gamepad.install_dpad_as_stick()
     if not Controller or not Controller.update_axis or gamepad._dpad_installed then return end
     gamepad._dpad_installed = true
+    -- Poll before the controller's update, and make sure it treats the
+    -- input as a controller: update_axis only runs while HID.controller is
+    -- set, and a d-pad press that arrives by a road vanilla does not see
+    -- would otherwise never switch it on (after a touch, say).
+    local orig_update = Controller.update
+    Controller.update = function(self, dt, ...)
+        pcall(poll_hardware)
+        local x, y = dpad_xy()
+        if x ~= 0 or y ~= 0 then ensure_controller(self) end
+        -- Belt and braces for vanilla's unguarded axis reads.
+        if self.HID and self.HID.controller and self.GAMEPAD and not self.GAMEPAD.object then
+            pcall(self.set_gamepad, self, self.keyboard_controller)
+        end
+        return orig_update(self, dt, ...)
+    end
+
     local orig = Controller.update_axis
     Controller.update_axis = function(self, dt)
         local x, y = dpad_xy()
