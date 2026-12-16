@@ -45,6 +45,9 @@ function settings.enabled()
     if G.SETTINGS.dualscreen_lite == nil then
         G.SETTINGS.dualscreen_lite = true
     end
+    if G.SETTINGS.dualscreen_async_copy == nil then
+        G.SETTINGS.dualscreen_async_copy = true
+    end
     if G.SETTINGS.dualscreen_fast_bg == nil then
         G.SETTINGS.dualscreen_fast_bg = true
     end
@@ -126,6 +129,11 @@ end
 --- cap: it is about the device, not about the second screen.
 function settings.lite()
     return not (G and G.SETTINGS and G.SETTINGS.dualscreen_lite == false)
+end
+
+--- Copy the lower panel off the GPU asynchronously (asyncread.lua).
+function settings.async_copy()
+    return not (G and G.SETTINGS and G.SETTINGS.dualscreen_async_copy == false)
 end
 
 --- Render the swirl background at its own block resolution and upscale it.
@@ -500,6 +508,12 @@ function settings.install()
                     label = "Show FPS counter",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_fps_counter",
+                    callback = settings.on_change,
+                }),
+                create_toggle({
+                    label = "Fast lower-screen copy",
+                    ref_table = G.SETTINGS,
+                    ref_value = "dualscreen_async_copy",
                     callback = settings.on_change,
                 }),
                 create_toggle({

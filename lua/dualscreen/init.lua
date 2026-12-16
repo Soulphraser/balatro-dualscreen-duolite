@@ -41,6 +41,7 @@ local menu     = require("dualscreen.menu")
 local led      = require("dualscreen.led")
 local hud      = require("dualscreen.hud")
 local perf     = require("dualscreen.perf")
+local asyncread = require("dualscreen.asyncread")
 
 DS.settings = settings
 pcall(settings.install)
@@ -1211,8 +1212,29 @@ end
 --- issued after the top screen was queued, that made the CPU sit out the
 --- whole top-screen GPU frame. At the top of the frame the queue holds only
 --- the previous frame, which the GPU has (nearly) finished.
+--- Async readback in use? Needs the native push-by-address entry point and
+--- a GL context that supports pixel-pack buffers; asyncread switches itself
+--- off for good on the first failure, and everything falls back to the
+--- synchronous path below.
+local function use_async()
+    return settings.async_copy() and bridge.has_push_addr() and not asyncread.failed
+end
+
+local function push_addr(addr, size, w, h)
+    local ok = bridge.push_pixels_addr(addr, size, w, h)
+    if ok then perf.note_panel_push() end
+    return ok
+end
+
 function DS.panel_readback()
-    if not pending_slot or not DS.companion_present or DS.panel_w == 0 then return end
+    if not DS.companion_present or DS.panel_w == 0 then return end
+    if use_async() then
+        local t = love.timer.getTime()
+        asyncread.poll(push_addr)
+        perf.add_time("readback", love.timer.getTime() - t)
+        return
+    end
+    if not pending_slot then return end
     local scale = settings.bottom_scale()
     local cw = math.max(1, math.floor(DS.panel_w * scale + 0.5))
     local ch = math.max(1, math.floor(DS.panel_h * scale + 0.5))
@@ -1334,6 +1356,16 @@ local function panel_frame()
         return
     end
 
+    if use_async() then
+        -- Queue the GPU-side copy now; DS.panel_readback picks it up on a
+        -- later frame once its fence has passed. If every buffer is still in
+        -- flight this push is simply skipped -- never waited for.
+        local okq = pcall(function()
+            local src = render.apply_crt(canvas, cw, ch, slot) or canvas
+            asyncread.issue(src, cw, ch)
+        end)
+        if okq and not asyncread.failed then return end
+    end
     pending_slot, pending_w, pending_h = slot, cw, ch
 end
 

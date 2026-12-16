@@ -33,6 +33,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <string.h>
+#include <stdint.h>
 
 #include "SDL_system.h"
 
@@ -313,9 +314,27 @@ static void   *g_frame_addr = NULL;
 static jlong   g_frame_cap = 0;
 static int     g_frame_w = 0, g_frame_h = 0;
 
+static int push_pixels_common(lua_State *L, const void *px);
+
 static int l_push_pixels2(lua_State *L) {
     luaL_checktype(L, 1, LUA_TLIGHTUSERDATA);
-    const void *px = lua_touserdata(L, 1);
+    return push_pixels_common(L, lua_touserdata(L, 1));
+}
+
+/*
+ * dsbridge.push_pixels_addr(address, size, w, h) -> boolean
+ *
+ * Same as push_pixels2, but the pixels' address comes as a NUMBER: it is a
+ * mapped GL pixel-pack buffer obtained through LuaJIT's FFI (asyncread.lua),
+ * which hands out cdata pointers, not light userdata. User-space addresses on
+ * arm64 Android fit in 48 bits, well inside a double's exact integer range.
+ */
+static int l_push_pixels_addr(lua_State *L) {
+    lua_Number a = luaL_checknumber(L, 1);
+    return push_pixels_common(L, (const void *) (uintptr_t) a);
+}
+
+static int push_pixels_common(lua_State *L, const void *px) {
     lua_Integer size = luaL_checkinteger(L, 2);
     int w = (int) luaL_checkinteger(L, 3);
     int h = (int) luaL_checkinteger(L, 4);
@@ -538,6 +557,7 @@ static int l_perf_hint(lua_State *L) {
 }
 
 static const luaL_Reg dsbridge_lib[] = {
+    { "push_pixels_addr", l_push_pixels_addr },
     { "perf_hint", l_perf_hint },
     { "panel_stats", l_panel_stats },
     { "leds_available", l_leds_available },

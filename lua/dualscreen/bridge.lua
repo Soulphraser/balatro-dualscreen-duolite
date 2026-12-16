@@ -147,6 +147,18 @@ function bridge.push_pixels_data(img, w, h)
     return okp and res and true or false
 end
 
+--- Ship a frame from a raw address (a mapped GL pixel-pack buffer, see
+--- asyncread.lua). False if the native module predates push_pixels_addr.
+function bridge.has_push_addr()
+    return ds ~= nil and ds.push_pixels_addr ~= nil
+end
+
+function bridge.push_pixels_addr(addr, size, w, h)
+    if not ds or not ds.push_pixels_addr then return false end
+    local ok, res = pcall(ds.push_pixels_addr, addr, size, w, h)
+    return ok and res and true or false
+end
+
 --- Set the joystick LED colour, 0..255 each. No-op without the native module
 --- or on a device without the vendor LED service.
 function bridge.set_leds(r, g, b)
