@@ -917,6 +917,7 @@ function love.update(dt)
             return orig_bpu(self, button, dt)
         end
 
+        pcall(gamepad.install_dpad_as_stick)
         DS.log("wrapped Controller hover/press for screen-2 sections")
     end
 

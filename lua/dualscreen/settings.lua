@@ -45,6 +45,9 @@ function settings.enabled()
     if G.SETTINGS.dualscreen_lite == nil then
         G.SETTINGS.dualscreen_lite = true
     end
+    if G.SETTINGS.dualscreen_crt_main == nil then
+        G.SETTINGS.dualscreen_crt_main = true
+    end
     if G.SETTINGS.dualscreen_async_copy == nil then
         G.SETTINGS.dualscreen_async_copy = true
     end
@@ -104,9 +107,16 @@ end
 
 --- Apply the top screen's CRT effect to the panel as well. Lite mode
 --- overrides it: the panel CRT is a whole extra full-screen pass.
+--- Lower-panel CRT. Lite mode used to force this off silently, which made
+--- the toggle look broken; it is the user's explicit choice, so it wins.
 function settings.crt2()
-    return settings.enabled() and not settings.lite()
+    return settings.enabled()
        and G.SETTINGS and G.SETTINGS.dualscreen_crt and true or false
+end
+
+--- Main-screen CRT (perf.lua swaps the final pass for a plain one when off).
+function settings.crt_main()
+    return not (G and G.SETTINGS and G.SETTINGS.dualscreen_crt_main == false)
 end
 
 -- Option tables for the cycles. Index is what G.SETTINGS stores, so a value
@@ -458,7 +468,7 @@ function settings.install()
                     callback = settings.on_change,
                 })
                 nodes[#nodes + 1] = create_toggle({
-                    label = "Enable CRT effect on 2nd screen",
+                    label = "CRT effect on lower screen",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_crt",
                     callback = settings.on_change,
@@ -511,6 +521,12 @@ function settings.install()
                     callback = settings.on_change,
                 }),
                 create_toggle({
+                    label = "CRT effect on main screen",
+                    ref_table = G.SETTINGS,
+                    ref_value = "dualscreen_crt_main",
+                    callback = settings.on_change,
+                }),
+                create_toggle({
                     label = "Fast lower-screen copy",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_async_copy",
@@ -536,6 +552,11 @@ function settings.install()
                     current_option = G.SETTINGS.dualscreen_top_res or 1,
                     opt_callback = "dualscreen_cycle_top_res",
                 }),
+            }
+            -- Text size and refresh live in the LEFT column: with all four
+            -- cycles on the right, that column ran past the 4:3 panel at
+            -- 130% text (the tab row and the Back button were clipped).
+            for _, c in ipairs({
                 big_cycle({
                     w = 3.2, scale = 0.62,
                     label = "Text size (applies on restart)",
@@ -550,7 +571,7 @@ function settings.install()
                     current_option = G.SETTINGS.dualscreen_panel_hz or 1,
                     opt_callback = "dualscreen_cycle_panel_hz",
                 }),
-            }
+            }) do nodes[#nodes + 1] = c end
             local toggles = nodes
             nodes = {
                 { n = G.UIT.R, config = { align = "cm", padding = 0.05 }, nodes = {

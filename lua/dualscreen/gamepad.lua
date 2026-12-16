@@ -289,9 +289,108 @@ local function seed_vanilla_focus_from_hand()
     last_vt = card   -- so sync_focus sees a CHANGE when vanilla moves off it
 end
 
+--------------------------------------------------------------------------
+-- D-PAD = LEFT STICK.
+--
+-- The left stick and the d-pad used to take different roads: the stick goes
+-- through vanilla's own conversion (update_axis -> handle_axis_buttons ->
+-- button_press_update), the d-pad through love.gamepadpressed, where it
+-- force-grabbed the hand cursor and diverged from the stick everywhere else
+-- (shop, blind select, lower-screen buttons). Player report: the stick feels
+-- right, the d-pad does not.
+--
+-- So the d-pad now IS the stick. Its presses are swallowed here and only
+-- recorded; while Controller:update_axis runs, the gamepad object it reads
+-- is a proxy whose leftx/lefty report the held d-pad as full deflection.
+-- Vanilla then does exactly what it does for the stick -- navigation, hold
+-- repeat, moving a dragged card -- and our button_press_update wrap routes it
+-- to the hand cursor exactly as for the stick.
+--------------------------------------------------------------------------
+
+local DP = { dpleft = true, dpright = true, dpup = true, dpdown = true }
+local dp_held = { dpleft = false, dpright = false, dpup = false, dpdown = false }
+-- A tap shorter than one frame (press and release between two update_axis
+-- calls) would never be seen; the latch keeps it alive for one read.
+local dp_latch = { dpleft = false, dpright = false, dpup = false, dpdown = false }
+
+local function on(b) return dp_held[b] or dp_latch[b] end
+
+local function dpad_xy()
+    local x = (on("dpright") and 1 or 0) - (on("dpleft") and 1 or 0)
+    local y = (on("dpdown") and 1 or 0) - (on("dpup") and 1 or 0)
+    return x, y
+end
+
+local function dpad_set(button, down)
+    dp_held[button] = down
+    if down then dp_latch[button] = true end
+    log((down and "dpad down " or "dpad up ") .. button)
+    local c = G and G.CONTROLLER
+    -- update_axis only runs while the HID is a controller.
+    if down and c and c.HID and not c.HID.controller and c.set_HID_flags then
+        pcall(c.set_HID_flags, c, "button")
+    end
+    return true
+end
+
+function gamepad.release_dpad()
+    for b in pairs(dp_held) do dp_held[b] = false; dp_latch[b] = false end
+end
+
+local proxies = setmetatable({}, { __mode = "k" })
+local NULL_PAD = { getGamepadAxis = function() return 0 end }
+
+local function proxy_for(real)
+    real = real or NULL_PAD
+    local p = proxies[real]
+    if p then return p end
+    p = setmetatable({}, { __index = function(_, k)
+        local v = real[k]
+        if type(v) == "function" then
+            return function(_, ...) return v(real, ...) end
+        end
+        return v
+    end })
+    p.getGamepadAxis = function(_, axis)
+        local v = real.getGamepadAxis and real:getGamepadAxis(axis) or 0
+        if axis == "leftx" or axis == "lefty" then
+            local x, y = dpad_xy()
+            local d = (axis == "leftx") and x or y
+            if x ~= 0 or y ~= 0 then return d end
+        end
+        return v
+    end
+    proxies[real] = p
+    return p
+end
+
+--- Wrap Controller:update_axis (called from init.lua's controller install).
+function gamepad.install_dpad_as_stick()
+    if not Controller or not Controller.update_axis or gamepad._dpad_installed then return end
+    gamepad._dpad_installed = true
+    local orig = Controller.update_axis
+    Controller.update_axis = function(self, dt)
+        local x, y = dpad_xy()
+        if (x == 0 and y == 0) or not self.GAMEPAD then
+            return orig(self, dt)
+        end
+        local real = self.GAMEPAD.object
+        self.GAMEPAD.object = proxy_for(real)
+        local ok, r = pcall(orig, self, dt)
+        self.GAMEPAD.object = real
+        for b in pairs(dp_latch) do dp_latch[b] = false end
+        if not ok then error(r, 0) end
+        return r
+    end
+    DS.log("gamepad: d-pad drives the left stick")
+end
+
 --- love.gamepadpressed route.
 function gamepad.pressed(button)
     log("gamepadpressed " .. tostring(button))
+    if DP[button] and gamepad._dpad_installed then
+        return dpad_set(button, true)
+    end
     if button == "dpup" or button == "dpdown" then
         seed_vanilla_focus_from_hand()
         return false   -- vanilla navigates
@@ -327,6 +426,10 @@ end
 
 --- Release route. A that never moved a card is an ordinary stage/unstage.
 function gamepad.released(button)
+    if DP[button] and gamepad._dpad_installed then
+        dpad_set(button, false)
+        return true
+    end
     if button ~= "a" then return false end
     local was_held, moved = a_held, a_moved
     a_held, a_moved = false, false

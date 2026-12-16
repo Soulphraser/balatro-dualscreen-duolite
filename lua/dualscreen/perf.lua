@@ -332,6 +332,40 @@ local function install_shader_variants()
             end)
             if not ok then DS.log("perf: lite shader build failed: " .. tostring(err)) end
             DS.log("perf: lite background shader " .. (perf.bg_lite and "built" or "unavailable"))
+        elseif type(code) == "string" and code:match("resources/shaders/CRT%.fs$") then
+            -- Lite CRT: the bloom kernel (only live when Graphics > Bloom is
+            -- on) is a 7x7 = 49-sample loop per pixel at 1920x1080. 3x3 =
+            -- 9 samples, renormalised so the glow has the same strength:
+            -- the 7x7 weights sum to 79.33 over a divisor of 9; the 3x3
+            -- weights sum to 14, so divide by 14 * 9 / 79.33 = 1.588.
+            local ok, err = pcall(function()
+                local src = love.filesystem.read(code)
+                if not src then return end
+                local lite, n1 = src:gsub("#define%s+BLOOM_AMT%s+3", "#define BLOOM_AMT 1", 1)
+                local n2
+                lite, n2 = lite:gsub("col%s*/=%s*float%(BLOOM_AMT%*BLOOM_AMT%);",
+                                     "col /= 1.588235;", 1)
+                if n1 ~= 1 or n2 ~= 1 then return end
+                perf.crt_full = sh
+                perf.crt_lite = orig_new(lite)
+            end)
+            if not ok then DS.log("perf: lite CRT build failed: " .. tostring(err)) end
+            -- "CRT off" for the main screen. The CRT pass is also where the
+            -- game applies its contrast curve (even at CRT 0 it does
+            -- (c - 0.55) * 1.14 + 0.5), so dropping the shader outright
+            -- would wash the picture out. This is that curve alone: one
+            -- texture read per pixel instead of the full effect.
+            pcall(function()
+                perf.crt_plain = orig_new([[
+vec4 effect(vec4 color, Image tex, vec2 tc, vec2 pc)
+{
+    vec3 c = Texel(tex, tc).rgb;
+    return vec4((c - vec3(0.55)) * 1.14 + vec3(0.5), 1.0);
+}
+]])
+            end)
+            DS.log("perf: CRT variants lite=" .. tostring(perf.crt_lite ~= nil)
+                   .. " plain=" .. tostring(perf.crt_plain ~= nil))
         end
         return sh
     end
@@ -495,9 +529,11 @@ function perf.prewarm_shaders()
             n = n + 1
         end
     end
-    if perf.bg_lite then
-        pcall(love.graphics.setShader, perf.bg_lite)
-        pcall(love.graphics.rectangle, "fill", 0, 0, 2, 2)
+    for _, sh in ipairs({ perf.bg_lite, perf.crt_lite, perf.crt_full, perf.crt_plain }) do
+        if sh then
+            pcall(love.graphics.setShader, sh)
+            pcall(love.graphics.rectangle, "fill", 0, 0, 2, 2)
+        end
     end
     love.graphics.pop()
     c:release()
@@ -571,7 +607,34 @@ local function reconcile_jit()
     DS.log("perf: lua jit " .. perf.jit_state())
 end
 
+local function reconcile_crt_shader()
+    if not perf.crt_full or not perf.crt_lite or not G or not G.SHADERS then return end
+    local cur = G.SHADERS.CRT
+    if cur ~= perf.crt_full and cur ~= perf.crt_lite then return end
+    local want = settings.lite() and perf.crt_lite or perf.crt_full
+    if cur ~= want then G.SHADERS.CRT = want end
+end
+
+--- Main-screen CRT switch. Game:draw sends the CRT uniforms and then sets the
+--- shader for its final full-screen draw onto the BACKBUFFER (canvas nil);
+--- when the toggle is off that one setShader is swapped for the plain
+--- contrast pass. The lower panel's CRT draws into its own canvas, so it is
+--- never caught by this.
+local function install_main_crt_switch()
+    local orig_set = love.graphics.setShader
+    love.graphics.setShader = function(sh, ...)
+        if sh ~= nil and perf.crt_plain and not settings.crt_main()
+           and (sh == perf.crt_full or sh == perf.crt_lite
+                or (G and G.SHADERS and sh == G.SHADERS.CRT))
+           and love.graphics.getCanvas() == nil then
+            return orig_set(perf.crt_plain)
+        end
+        return orig_set(sh, ...)
+    end
+end
+
 function perf.reconcile()
+    pcall(reconcile_crt_shader)
     pcall(reconcile_jit)
     pcall(reconcile_top_scale)
     pcall(reconcile_shader)
@@ -588,6 +651,7 @@ function perf.install()
     end
 
     pcall(install_shader_variants)
+    pcall(install_main_crt_switch)
     pcall(install_fast_bg)
 
     -- Time the swap: how long present() waits tells whether vsync is what
