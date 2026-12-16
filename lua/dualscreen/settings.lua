@@ -622,7 +622,7 @@ function settings.install()
                 }),
                 big_cycle({
                     w = 3.2, scale = 0.62,
-                    label = "CRT style",
+                    label = "CRT style (both screens)",
                     options = settings.CRT_STYLE_LABELS,
                     current_option = G.SETTINGS.dualscreen_crt_style or 2,
                     opt_callback = "dualscreen_cycle_crt_style",
