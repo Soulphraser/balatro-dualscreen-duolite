@@ -147,6 +147,14 @@ function bridge.push_pixels_data(img, w, h)
     return okp and res and true or false
 end
 
+--- Gamepad bits read by Android keycode (see BalatroActivity.handlePadKey).
+--- 0 when the native side predates it.
+function bridge.pad_state()
+    if not ds or not ds.pad_state then return 0 end
+    local ok, v = pcall(ds.pad_state)
+    return ok and tonumber(v) or 0
+end
+
 --- Ship a frame from a raw address (a mapped GL pixel-pack buffer, see
 --- asyncread.lua). False if the native module predates push_pixels_addr.
 function bridge.has_push_addr()

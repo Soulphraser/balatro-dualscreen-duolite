@@ -24,6 +24,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.util.Log;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import java.util.concurrent.atomic.AtomicInteger;
 import androidx.annotation.Keep;
 import com.balatro.dualscreen.companion.CompanionDisplayManager;
 import com.balatro.dualscreen.companion.CompanionEventQueue;
@@ -492,5 +495,92 @@ public class BalatroActivity extends GameActivity {
     /** Called from the UI thread when screen 2 is touched. */
     public static void postEvent(String event) {
         EVENTS.offer(event);
+    }
+
+    // ------------------------------------------------------------------
+    // Gamepad buttons read by Android KEYCODE, not by SDL's mapping.
+    //
+    // SDL builds an Android controller's mapping from the buttons the
+    // device DECLARES (InputDevice.hasKeys) and packs the indices; if a
+    // handheld under-declares, every button after the gap shifts. On the
+    // Retroid Pocket Duo Lite that is exactly the symptom: L2 opened Run
+    // Info (SELECT's job) and the d-pad never reached the game's menus.
+    // KEYCODEs are unambiguous, so for these seven buttons the game reads
+    // the state from here (dualscreen/gamepad.lua) and SDL never sees them.
+    //
+    // Only while Lua is actually polling: a build without the Lua side, or a
+    // Lua side that stopped, gets the keys through SDL as before.
+    // ------------------------------------------------------------------
+
+    private static final int PAD_UP = 1, PAD_DOWN = 2, PAD_LEFT = 4, PAD_RIGHT = 8,
+            PAD_SELECT = 16, PAD_L2 = 32, PAD_R2 = 64;
+    private static volatile int padHeld = 0;
+    private static final AtomicInteger padTapped = new AtomicInteger();
+    private static volatile long padPolledAtMs = 0;
+
+    private static int padBit(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP: return PAD_UP;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return PAD_DOWN;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return PAD_LEFT;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return PAD_RIGHT;
+            case KeyEvent.KEYCODE_BUTTON_SELECT: return PAD_SELECT;
+            case KeyEvent.KEYCODE_BUTTON_L2: return PAD_L2;
+            case KeyEvent.KEYCODE_BUTTON_R2: return PAD_R2;
+            default: return 0;
+        }
+    }
+
+    private static boolean fromPad(KeyEvent e) {
+        int src = e.getSource();
+        return (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            || (src & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
+    }
+
+    /** UI thread. Returns true if the event was taken. */
+    public static boolean handlePadKey(KeyEvent e) {
+        if (System.currentTimeMillis() - padPolledAtMs > 1000) {
+            return false;
+        }
+        int bit = padBit(e.getKeyCode());
+        if (bit == 0 && e.getKeyCode() == KeyEvent.KEYCODE_BACK && fromPad(e)) {
+            bit = PAD_SELECT;   // some handhelds send BACK for Select
+        }
+        if (bit == 0 || !fromPad(e)) {
+            return false;
+        }
+        int a = e.getAction();
+        synchronized (padTapped) {
+            if (a == KeyEvent.ACTION_DOWN) {
+                padHeld |= bit;
+                if (e.getRepeatCount() == 0) {
+                    padTapped.set(padTapped.get() | bit);
+                }
+            } else if (a == KeyEvent.ACTION_UP) {
+                padHeld &= ~bit;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (handlePadKey(event)) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    /**
+     * LOVE thread, once per frame. Bits held now, OR'd with bits pressed
+     * since the last call (so a tap shorter than a frame is not lost).
+     */
+    @Keep
+    public static int padStateFromNative() {
+        padPolledAtMs = System.currentTimeMillis();
+        synchronized (padTapped) {
+            return padHeld | padTapped.getAndSet(0);
+        }
     }
 }

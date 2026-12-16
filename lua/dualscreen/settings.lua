@@ -54,6 +54,16 @@ function settings.enabled()
     if G.SETTINGS.dualscreen_fast_bg == nil then
         G.SETTINGS.dualscreen_fast_bg = true
     end
+    -- Resolution lists grew from 3 steps to 8; the old indices are carried
+    -- over into new keys so a saved choice keeps meaning the same percentage.
+    if G.SETTINGS.dualscreen_bottom_res2 == nil then
+        local old = G.SETTINGS.dualscreen_bottom_res
+        G.SETTINGS.dualscreen_bottom_res2 = ({ 1, 5, 8 })[old or 2] or 5
+    end
+    if G.SETTINGS.dualscreen_top_res2 == nil then
+        local old = G.SETTINGS.dualscreen_top_res
+        G.SETTINGS.dualscreen_top_res2 = ({ 1, 3, 5 })[old or 1] or 1
+    end
     if G.SETTINGS.dualscreen_bottom_res == nil then
         G.SETTINGS.dualscreen_bottom_res = 2      -- 75%
     end
@@ -128,10 +138,13 @@ end
 
 -- Option tables for the cycles. Index is what G.SETTINGS stores, so a value
 -- persisted by one build stays meaningful to the next.
-settings.BOTTOM_RES = { 1.0, 0.75, 0.5 }
-settings.BOTTOM_RES_LABELS = { "100%", "75%", "50%" }
-settings.TOP_RES = { 1.0, 0.85, 0.75 }
-settings.TOP_RES_LABELS = { "100%", "85%", "75%" }
+-- Both screens share one list. Every step is a multiple of 5%, which keeps
+-- the lower panel's width (1280 * scale) a multiple of 64 pixels -- the row
+-- size Adreno needs for its asynchronous readback (asyncread.lua).
+settings.BOTTOM_RES = { 1.0, 0.9, 0.85, 0.8, 0.75, 0.7, 0.6, 0.5 }
+settings.BOTTOM_RES_LABELS = { "100%", "90%", "85%", "80%", "75%", "70%", "60%", "50%" }
+settings.TOP_RES = settings.BOTTOM_RES
+settings.TOP_RES_LABELS = settings.BOTTOM_RES_LABELS
 settings.TEXT_SCALE = { 1.0, 1.1, 1.2, 1.3 }
 settings.TEXT_SCALE_LABELS = { "100%", "110%", "120%", "130%" }
 settings.PANEL_HZ = { 60, 30 }
@@ -190,13 +203,13 @@ end
 --- Internal render scale of the lower panel (1.0 = native panel pixels).
 function settings.bottom_scale()
     return pick(settings.BOTTOM_RES,
-                G and G.SETTINGS and G.SETTINGS.dualscreen_bottom_res, 0.75)
+                G and G.SETTINGS and G.SETTINGS.dualscreen_bottom_res2, 0.75)
 end
 
 --- Internal render scale of the top screen's game canvas.
 function settings.top_scale()
     return pick(settings.TOP_RES,
-                G and G.SETTINGS and G.SETTINGS.dualscreen_top_res, 1.0)
+                G and G.SETTINGS and G.SETTINGS.dualscreen_top_res2, 1.0)
 end
 
 --- Multiplier on every font's size. Read when the game sets its language,
@@ -353,6 +366,8 @@ end
 -- one attempt rather than one per tab open.
 local kofi_image = nil
 
+local UI_K = 1   -- widget scale for the tab being built (see settings_tab)
+
 function settings.kofi_badge()
     if kofi_image == nil then
         local ok, img = pcall(love.graphics.newImage,
@@ -361,7 +376,7 @@ function settings.kofi_badge()
     end
     if not kofi_image then return nil end
     local ok, sprite = pcall(function()
-        local w = 3.0
+        local w = 3.0 * UI_K
         local h = w * kofi_image:getHeight() / kofi_image:getWidth()
         return Sprite(0, 0, w, h, {
             image = kofi_image,
@@ -384,13 +399,19 @@ end
 --- wider and taller minimum and a larger glyph. Behaviour is untouched; the
 --- arrows still fire vanilla's option_cycle.
 local function big_cycle(args)
+    if UI_K ~= 1 then
+        args.w = (args.w or 3.2) * UI_K
+        -- The cycle's value text sits inside its pill and shrank to
+        -- unreadable at the full factor; it gets a little of it back.
+        args.scale = (args.scale or 0.62) * math.min(1, UI_K * 1.35)
+    end
     local t = create_option_cycle(args)
     local function walk(n)
         if type(n) ~= "table" then return end
         local c = n.config
         if c and c.button == "option_cycle" then
-            c.minw = 1.0
-            c.minh = 0.75
+            c.minw = 1.0 * UI_K
+            c.minh = 0.75 * UI_K
             for _, ch in ipairs(n.nodes or {}) do
                 if ch.config and ch.config.ref_value then
                     ch.config.scale = (ch.config.scale or 0.4) * 1.5
@@ -427,11 +448,11 @@ function settings.install()
     -- The Ko-fi button's callback. pcall'd: openURL can be refused by the
     -- OS, and a settings button must never take the game down.
     G.FUNCS.dualscreen_cycle_bottom_res = function(args)
-        G.SETTINGS.dualscreen_bottom_res = args.to_key
+        G.SETTINGS.dualscreen_bottom_res2 = args.to_key
         settings.on_change()
     end
     G.FUNCS.dualscreen_cycle_top_res = function(args)
-        G.SETTINGS.dualscreen_top_res = args.to_key
+        G.SETTINGS.dualscreen_top_res2 = args.to_key
         settings.on_change()
     end
     G.FUNCS.dualscreen_cycle_text_scale = function(args)
@@ -482,11 +503,27 @@ function settings.install()
     local orig_settings_tab = G.UIDEF.settings_tab
     G.UIDEF.settings_tab = function(tab)
         if tab == "DualScreen" then
+            -- IN A RUN this menu opens on the TOP screen, where nothing fits
+            -- it to the display (the lower panel's overlay section does). At
+            -- 120-130% text it ran off the top and bottom there. So inside a
+            -- run, scale the tab's own widgets back by the text size and a
+            -- little more; on the lower screen it keeps its big targets.
+            local in_run = G.STAGE and G.STAGES and G.STAGE == G.STAGES.RUN
+            UI_K = in_run and (0.82 / settings.text_scale()) or 1
+            local function tog(args)
+                if UI_K ~= 1 then
+                    args.w = 3 * UI_K
+                    args.h = 0.5 * UI_K
+                    args.scale = UI_K
+                    args.label_scale = 0.4 * UI_K
+                end
+                return create_toggle(args)
+            end
             -- The sub-toggles appear only while the master is on: with the
             -- second screen disabled they are all forced off (and stashed for
             -- restore), and dead toggles would only mislead.
             local nodes = {
-                create_toggle({
+                tog({
                     label = "Use second screen",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_enabled",
@@ -494,25 +531,25 @@ function settings.install()
                 }),
             }
             if G.SETTINGS.dualscreen_enabled then
-                nodes[#nodes + 1] = create_toggle({
+                nodes[#nodes + 1] = tog({
                     label = "Hand score on second screen",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_hand_score",
                     callback = settings.on_change,
                 })
-                nodes[#nodes + 1] = create_toggle({
+                nodes[#nodes + 1] = tog({
                     label = "Consumables on second screen",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_consumables",
                     callback = settings.on_change,
                 })
-                nodes[#nodes + 1] = create_toggle({
+                nodes[#nodes + 1] = tog({
                     label = "Larger joker area",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_larger_jokers",
                     callback = settings.on_change,
                 })
-                nodes[#nodes + 1] = create_toggle({
+                nodes[#nodes + 1] = tog({
                     label = "CRT effect on lower screen",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_crt",
@@ -524,14 +561,14 @@ function settings.install()
             -- never stashed.
             -- Only offered where the LED service exists.
             if settings.leds_present() then
-                nodes[#nodes + 1] = create_toggle({
+                nodes[#nodes + 1] = tog({
                     label = "AYN Thor: Enable RGB effects.",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_rgb_leds",
                     callback = settings.on_change,
                 })
             end
-            nodes[#nodes + 1] = create_toggle({
+            nodes[#nodes + 1] = tog({
                 label = "Limit to 60 FPS (saves battery)",
                 ref_table = G.SETTINGS,
                 ref_value = "dualscreen_fps60",
@@ -543,35 +580,35 @@ function settings.install()
             local perf = {
                 { n = G.UIT.R, config = { align = "cm", padding = 0.05 }, nodes = {
                     { n = G.UIT.T, config = {
-                        text = "Performance", scale = 0.4,
+                        text = "Performance", scale = 0.4 * UI_K,
                         colour = G.C.UI.TEXT_LIGHT, shadow = true,
                     } },
                 } },
-                create_toggle({
+                tog({
                     label = "Lite mode (low-end GPUs)",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_lite",
                     callback = settings.on_change,
                 }),
-                create_toggle({
+                tog({
                     label = "Lua JIT compiler (faster)",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_lua_jit",
                     callback = settings.on_change,
                 }),
-                create_toggle({
+                tog({
                     label = "Show FPS counter",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_fps_counter",
                     callback = settings.on_change,
                 }),
-                create_toggle({
+                tog({
                     label = "CRT effect on main screen",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_crt_main",
                     callback = settings.on_change,
                 }),
-                create_toggle({
+                tog({
                     label = "Fast lower-screen copy",
                     ref_table = G.SETTINGS,
                     ref_value = "dualscreen_async_copy",
@@ -588,14 +625,14 @@ function settings.install()
                     w = 3.2, scale = 0.62,
                     label = "Lower screen resolution",
                     options = settings.BOTTOM_RES_LABELS,
-                    current_option = G.SETTINGS.dualscreen_bottom_res or 2,
+                    current_option = G.SETTINGS.dualscreen_bottom_res2 or 5,
                     opt_callback = "dualscreen_cycle_bottom_res",
                 }),
                 big_cycle({
                     w = 3.2, scale = 0.62,
                     label = "Upper screen resolution",
                     options = settings.TOP_RES_LABELS,
-                    current_option = G.SETTINGS.dualscreen_top_res or 1,
+                    current_option = G.SETTINGS.dualscreen_top_res2 or 1,
                     opt_callback = "dualscreen_cycle_top_res",
                 }),
             }
@@ -646,13 +683,13 @@ function settings.install()
                     { n = G.UIT.R, config = { align = "cm" }, nodes = {
                         { n = G.UIT.T, config = {
                             text = "Balatro Dual Screen mod by Rosbean.",
-                            scale = 0.3, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                            scale = 0.3 * UI_K, colour = G.C.UI.TEXT_LIGHT, shadow = true,
                         } },
                     } },
                     { n = G.UIT.R, config = { align = "cm" }, nodes = {
                         { n = G.UIT.T, config = {
                             text = "Say thanks on Ko-Fi!",
-                            scale = 0.3, colour = G.C.UI.TEXT_LIGHT, shadow = true,
+                            scale = 0.3 * UI_K, colour = G.C.UI.TEXT_LIGHT, shadow = true,
                         } },
                     } },
                 },

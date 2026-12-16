@@ -496,6 +496,31 @@ static int l_leds_available(lua_State *L) {
 }
 
 /*
+ * dsbridge.pad_state() -> integer
+ *
+ * Gamepad buttons read by Android keycode (BalatroActivity.handlePadKey):
+ * bit 1 up, 2 down, 4 left, 8 right, 16 select, 32 L2, 64 R2 -- held now, or
+ * pressed since the previous call. Polling it also tells the Java side Lua is
+ * alive, which is what lets it take those keys away from SDL.
+ */
+static jmethodID s_mid_padStateFromNative = NULL;
+static int l_pad_state(lua_State *L) {
+    ds_ctx c;
+    if (!ds_ctx_acquire(&c)) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    jint v = 0;
+    jmethodID mid = ds_mid(&c, &s_mid_padStateFromNative, "padStateFromNative", "()I");
+    if (mid != NULL) {
+        v = (*c.env)->CallStaticIntMethod(c.env, c.clazz, mid);
+    }
+    ds_ctx_release(&c);
+    lua_pushinteger(L, (lua_Integer) v);
+    return 1;
+}
+
+/*
  * dsbridge.panel_stats() -> string? "shownFps,blitMs"
  *
  * For the in-game FPS counter: how many frames per second the companion view
@@ -561,6 +586,7 @@ static const luaL_Reg dsbridge_lib[] = {
     { "perf_hint", l_perf_hint },
     { "panel_stats", l_panel_stats },
     { "leds_available", l_leds_available },
+    { "pad_state", l_pad_state },
     { "panel_size", l_panel_size },
     { "push_pixels", l_push_pixels },
     { "push_pixels2", l_push_pixels2 },

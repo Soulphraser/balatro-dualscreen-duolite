@@ -327,8 +327,44 @@ local HAT_BITS = {
     u = "dpup", d = "dpdown", l = "dpleft", r = "dpright",
 }
 
+-- Android-keycode state (BalatroActivity.handlePadKey): the authoritative
+-- source on the Duo Lite, whose SDL mapping is shifted. Bits:
+local PAD_BITS = { dpup = 1, dpdown = 2, dpleft = 4, dpright = 8 }
+local PAD_SELECT, PAD_L2, PAD_R2 = 16, 32, 64
+local pad_mask = 0
+local trig_l, trig_r = false, false
+local select_down = false
+
+local function pad_joystick()
+    for i = 1, #sticks do
+        local okg, isg = pcall(function() return sticks[i]:isGamepad() end)
+        if okg and isg then return sticks[i] end
+    end
+    return G and G.CONTROLLER and (G.CONTROLLER.GAMEPAD.object or G.CONTROLLER.keyboard_controller)
+end
+
+--- SELECT is a plain button press for vanilla ('back' = Run Info).
+local function update_select(down)
+    if down == select_down then return end
+    select_down = down
+    local js = pad_joystick()
+    if not js then return end
+    if down then
+        pcall(love.gamepadpressed, js, "back")
+    else
+        pcall(love.gamepadreleased, js, "back")
+    end
+end
+
 local function poll_hardware()
     for b in pairs(polled) do polled[b] = false end
+    local bridge = DS and DS.bridge
+    pad_mask = bridge and bridge.pad_state and bridge.pad_state() or 0
+    for b, bit in pairs(PAD_BITS) do
+        if pad_mask % (bit * 2) >= bit then polled[b] = true end
+    end
+    trig_l = pad_mask % (PAD_L2 * 2) >= PAD_L2
+    trig_r = pad_mask % (PAD_R2 * 2) >= PAD_R2
     local now = love.timer.getTime()
     if now - sticks_at > 1.0 then
         sticks = love.joystick and love.joystick.getJoysticks() or {}
@@ -425,6 +461,10 @@ local function proxy_for(real)
             local x, y = dpad_xy()
             local d = (axis == "leftx") and x or y
             if x ~= 0 or y ~= 0 then return d end
+        elseif axis == "triggerleft" and trig_l then
+            return 1
+        elseif axis == "triggerright" and trig_r then
+            return 1
         end
         return v
     end
@@ -444,7 +484,10 @@ function gamepad.install_dpad_as_stick()
     Controller.update = function(self, dt, ...)
         pcall(poll_hardware)
         local x, y = dpad_xy()
-        if x ~= 0 or y ~= 0 then ensure_controller(self) end
+        if x ~= 0 or y ~= 0 or trig_l or trig_r or pad_mask >= PAD_SELECT then
+            ensure_controller(self)
+        end
+        pcall(update_select, pad_mask % (PAD_SELECT * 2) >= PAD_SELECT)
         -- Belt and braces for vanilla's unguarded axis reads.
         if self.HID and self.HID.controller and self.GAMEPAD and not self.GAMEPAD.object then
             pcall(self.set_gamepad, self, self.keyboard_controller)
@@ -455,7 +498,7 @@ function gamepad.install_dpad_as_stick()
     local orig = Controller.update_axis
     Controller.update_axis = function(self, dt)
         local x, y = dpad_xy()
-        if (x == 0 and y == 0) or not self.GAMEPAD then
+        if (x == 0 and y == 0 and not trig_l and not trig_r) or not self.GAMEPAD then
             return orig(self, dt)
         end
         local real = self.GAMEPAD.object
