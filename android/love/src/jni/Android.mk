@@ -8,16 +8,17 @@ ifeq ($(OS),Windows_NT)
     # exactly this reason, but the Android Gradle Plugin passes
     # LOCAL_SHORT_COMMANDS=false on the command line, which beats any plain
     # makefile assignment -- only `override` can win against it.
-    #
-    # NOT during AGP's configure pass. That pass is a dry run (make -n) used
-    # to harvest compile commands; short commands write their list files
-    # while the makefile is expanded, into object directories a dry run
-    # never creates, so it dies with "open: ...cflags.tmp: No such file".
-    # MAKEFLAGS' first word holds the single-letter flags, so 'n' there
-    # means -n. The real build has no -n and gets response files.
-    ifeq (,$(findstring n,$(firstword -$(MAKEFLAGS))))
-        override LOCAL_SHORT_COMMANDS := true
-    endif
+    override LOCAL_SHORT_COMMANDS := true
+    # Short commands write their response files with $(file ...) into the
+    # object directories. AGP's configure pass is a dry run (make -n): make
+    # still expands every recipe -- so the $(file) writes happen -- but runs
+    # none, so the `md` recipes that would create those directories never
+    # execute, and the write fails ("open: ...SDL.o.cflags.tmp: No such
+    # file"). host-mkdir (NDK build/core/definitions-host.mk) is the command
+    # every directory rule expands; doing the mkdir in a $(shell) at
+    # EXPANSION time makes it happen in a dry run too. The returned command
+    # is a no-op. Same quoting as the NDK's own definition.
+    host-mkdir = $(shell md $(subst /,\,"$1") >NUL 2>NUL || rem)rem
 else
     SHELL_EXECUTOR := sh
     SCRIPT_EXTENSION := sh
