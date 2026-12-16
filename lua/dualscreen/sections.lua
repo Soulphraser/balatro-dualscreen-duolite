@@ -330,12 +330,26 @@ end
 --- Card:open sets `self.opening = true` (card.lua:1685) and the card is by
 --- then detached from its area, so this identity test is both precise and the
 --- only handle available.
+-- Walks every card in the game (the whole deck included), and was asked on
+-- every booster_pack.live() -- i.e. for every object drawn or hit-tested, a
+-- couple of thousand card visits a frame to answer "no". Answered once per
+-- frame/tick now (see the memo below sections.owns).
+local oc_frame, oc_tick, oc_val = -1, -1, nil
+local oc_tick_ref = { n = 0 }
 local function opening_card()
     if not G or not G.I or not G.I.CARD then return nil end
-    for _, c in pairs(G.I.CARD) do
-        if c.opening and not c.REMOVED then return c end
+    local f = DS and DS.FRAME or 0
+    if f == oc_frame and oc_tick == oc_tick_ref.n then
+        if oc_val == nil or (oc_val.opening and not oc_val.REMOVED) then
+            return oc_val
+        end
     end
-    return nil
+    oc_frame, oc_tick = f, oc_tick_ref.n
+    oc_val = nil
+    for _, c in pairs(G.I.CARD) do
+        if c.opening and not c.REMOVED then oc_val = c break end
+    end
+    return oc_val
 end
 
 --- The consumables' draw-time offset onto the panel's top-right, or nil.
@@ -1555,7 +1569,17 @@ end
 
 --- Does any live section own this object? Drives screen-1 suppression.
 --- Hot path: called for every drawn object, every frame. No allocation.
-function sections.owns(obj)
+-- Per-frame memo. sections.owns runs for every object the game draws or
+-- hit-tests (two dozen calls a frame), and each call walked every section's
+-- live() and owns() -- some of which scan card lists. Ownership only changes
+-- when game state does, so one answer per object per frame is enough; the
+-- memo is dropped whenever the frame counter (DS.FRAME, bumped in love.draw)
+-- or the update tick moves on.
+local memo, memo_frame, memo_tick = setmetatable({}, { __mode = "k" }), -1, -1
+local tick = 0
+function sections.new_tick() tick = tick + 1; oc_tick_ref.n = tick end
+
+local function owns_uncached(obj)
     for i = 1, #sections.list do
         local s = sections.list[i]
         if s.live() and s.owns(obj) then
@@ -1563,6 +1587,21 @@ function sections.owns(obj)
         end
     end
     return false
+end
+
+function sections.owns(obj)
+    if type(obj) ~= "table" then return owns_uncached(obj) end
+    local f = DS and DS.FRAME or 0
+    if f ~= memo_frame or tick ~= memo_tick then
+        for k in pairs(memo) do memo[k] = nil end
+        memo_frame, memo_tick = f, tick
+    end
+    local r = memo[obj]
+    if r == nil then
+        r = owns_uncached(obj)
+        memo[obj] = r
+    end
+    return r
 end
 
 --- The tile-space rectangle screen 2 should frame, or nil if no live section

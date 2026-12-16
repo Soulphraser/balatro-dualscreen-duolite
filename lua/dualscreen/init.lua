@@ -1458,6 +1458,7 @@ do
     local inner_update = love.update
     function love.update(dt)
         local t = love.timer.getTime()
+        sections.new_tick()
         inner_update(dt)
         perf.add_time("tick", love.timer.getTime() - t)
     end
