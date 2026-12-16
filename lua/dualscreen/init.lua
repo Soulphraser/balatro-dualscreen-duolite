@@ -290,6 +290,42 @@ end
 --- the hash BACKWARDS so the last thing drawn is hit first, skip REMOVED nodes,
 --- and require states.collide.can just as the controller does before treating a
 --- node as a collision target.
+--- May screen 2 interact with `v` while the tutorial is up?
+---
+--- On screen 1 the tutorial is enforced by geometry: G.OVERLAY_TUTORIAL is a
+--- room-sized UIBox (common_events.lua:2186) drawn over everything, and only
+--- the objects in G.OVERLAY_TUTORIAL.highlights are drawn again above it
+--- (game.lua, the OVERLAY_TUTORIAL branch of Game:draw), so a click can only
+--- land on Jimbo or on what the current step points at.
+---
+--- Screen 2 is hit-tested against DS.HASH2, which the overlay is not in, so
+--- that wall did not exist there. Leaving the shop with the panel's Next Round
+--- button while the shop tutorial was still queued removed G.shop_jokers, and
+--- the next step's highlight function (state_events.lua:1553,
+--- `G.shop_jokers.cards[1]`) took the game down. Reproduce the wall instead:
+--- with a tutorial up, only a highlighted object -- or something inside one
+--- (an element of a highlighted UIBox, a card in a highlighted area) -- is
+--- touchable. No tutorial, no restriction.
+local function tutorial_allows(v)
+    local tut = G and G.OVERLAY_TUTORIAL
+    if not tut or tut.REMOVED then return true end
+    local hl = tut.highlights
+    if type(hl) ~= "table" then return false end   -- between steps: all blocked
+    local node, depth = v, 0
+    while node and depth < 64 do
+        for _, h in ipairs(hl) do
+            if h == node then return true end
+        end
+        local up = node.parent
+        if not up and node.UIBox and node.UIBox ~= node then up = node.UIBox end
+        if not up and node.area then up = node.area end
+        node = up
+        depth = depth + 1
+    end
+    return false
+end
+DS.tutorial_allows = tutorial_allows
+
 function DS.hit_test(px, py, want_hover)
     if not DS.active or #DS.HASH2 == 0 then return nil end
     local tx, ty = render.panel_to_tile(px, py, DS.panel_w or 0, DS.panel_h or 0)
@@ -340,6 +376,10 @@ function DS.hit_test(px, py, want_hover)
                 or (not want_hover
                     and v.states.collide and v.states.collide.can))
            and v:collides_with_point(point) then
+            -- The topmost hit is what the finger is on; if the tutorial
+            -- forbids it, the touch lands on the overlay, i.e. nowhere --
+            -- never on something underneath.
+            if not tutorial_allows(v) then return nil end
             return v
         end
     end
@@ -782,6 +822,9 @@ function love.update(dt)
             if not f or f.REMOVED then return nil end
             if not (self.HID and self.HID.controller) then return nil end
             if not DS.HASH2_SET[f] then return nil end
+            -- Same wall as touch: a pad press must not reach a panel node the
+            -- tutorial overlay would cover. See tutorial_allows.
+            if not tutorial_allows(f) then return nil end
             return f
         end
 
