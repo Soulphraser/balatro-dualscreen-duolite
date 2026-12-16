@@ -868,6 +868,110 @@ function love.update(dt)
             return f
         end
 
+        ------------------------------------------------------------------
+        -- SCREEN-AWARE DIRECTIONAL FOCUS.
+        --
+        -- Vanilla picks the nearest focusable in the pushed direction by
+        -- GAME-SPACE position (controller.lua update_focus). With part of the
+        -- game drawn on screen 2, game space no longer matches what the
+        -- player sees: on the main menu the title card sits, in game space,
+        -- between OPTIONS and PLAY, so pushing up from COLLECTION went
+        -- QUIT -> OPTIONS -> the card on the TOP screen -> PLAY.
+        --
+        -- The player's model is two screens stacked. So a push first stays on
+        -- the screen the focus is on; only when nothing lies that way does Up
+        -- from screen 2 cross to screen 1 (its bottom-most focusable) or Down
+        -- from screen 1 cross to screen 2 (its top-most). Left/right never
+        -- cross.
+        ------------------------------------------------------------------
+        local screen_filter = nil      -- nil = off; true/false = keep panel/top
+        local orig_focusable = Controller.is_node_focusable
+        Controller.is_node_focusable = function(self, node, ...)
+            local ok = orig_focusable(self, node, ...)
+            if ok and screen_filter ~= nil then
+                local on_panel = DS.HASH2_SET[node] and true or false
+                if on_panel ~= screen_filter then return false end
+            end
+            return ok
+        end
+
+        --- Candidates on the other screen, best first: Up into screen 1 =
+        --- its lowest items, Down into screen 2 = its highest; ties go to the
+        --- nearest horizontally.
+        local function cross_candidates(self, dir, from_panel)
+            if dir ~= "U" and dir ~= "D" then return nil end
+            if from_panel ~= (dir == "U") then return nil end
+            local want_panel = not from_panel
+            local cur = self.focused.target
+            local cx = cur and cur.T and (cur.T.x + 0.5 * cur.T.w) or 0
+            local list = {}
+            for _, v in pairs(G.MOVEABLES) do
+                local st = v.states
+                if v ~= cur and not v.REMOVED and st
+                   and st.visible ~= false and st.collide and st.collide.can ~= false
+                   and orig_focusable(self, v)
+                   and (DS.HASH2_SET[v] and true or false) == want_panel then
+                    local t = v.T
+                    list[#list + 1] = {
+                        v = v,
+                        key = want_panel and t.y or -(t.y + t.h),
+                        dx = math.abs(t.x + 0.5 * t.w - cx),
+                    }
+                end
+            end
+            table.sort(list, function(p, q)
+                if math.abs(p.key - q.key) > 0.05 then return p.key < q.key end
+                return p.dx < q.dx
+            end)
+            return list
+        end
+
+        local orig_update_focus = Controller.update_focus
+        Controller.update_focus = function(self, dir, ...)
+            local cur = self.focused and self.focused.target
+            if not dir or not cur or cur.REMOVED or not DS.active
+               or not (self.HID and self.HID.controller) then
+                return orig_update_focus(self, dir, ...)
+            end
+            local from_panel = DS.HASH2_SET[cur] and true or false
+            screen_filter = from_panel
+            local ok, err = pcall(orig_update_focus, self, dir, ...)
+            screen_filter = nil
+            if not ok then error(err, 0) end
+            local now = self.focused.target
+            if now == cur or now == nil then
+                -- Take the best candidate vanilla agrees to keep: put the
+                -- cursor on it and run the no-direction pass, which drops a
+                -- target the cursor cannot collide with (the deck's hover-only
+                -- "View Deck" tag, say). At most a few tries.
+                local landed = false
+                local list = cross_candidates(self, dir, from_panel)
+                for i = 1, math.min(4, list and #list or 0) do
+                    local nxt = list[i].v
+                    if cur and cur.states then cur.states.focus.is = false end
+                    self.focused.target = nxt
+                    nxt.states.focus.is = true
+                    pcall(self.update_cursor, self)
+                    pcall(orig_update_focus, self)
+                    if self.focused.target == nxt then
+                        landed = true
+                        G.VIBRATION = (G.VIBRATION or 0) + 0.7
+                        break
+                    end
+                    nxt.states.focus.is = false
+                end
+                if list and #list > 0 and not landed and cur and not cur.REMOVED then
+                    self.focused.target = cur
+                    cur.states.focus.is = true
+                    pcall(self.update_cursor, self)
+                end
+                if (not list or #list == 0) and now == nil and cur and not cur.REMOVED then
+                    self.focused.target = cur
+                    cur.states.focus.is = true
+                end
+            end
+        end
+
         local orig_hover = Controller.set_cursor_hover
         Controller.set_cursor_hover = function(self, ...)
             local f = focused_on_panel(self)
