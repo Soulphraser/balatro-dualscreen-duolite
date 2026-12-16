@@ -161,6 +161,28 @@ function bridge.has_push_addr()
     return ds ~= nil and ds.push_pixels_addr ~= nil
 end
 
+--- Hand the copy to the native worker thread. True = accepted: the memory
+--- must stay valid until bridge.copy_done(). False = busy / unavailable.
+function bridge.has_async_copy()
+    return ds ~= nil and ds.push_pixels_addr_async ~= nil and ds.copy_done ~= nil
+end
+
+function bridge.push_pixels_addr_async(addr, size, w, h)
+    if not ds or not ds.push_pixels_addr_async then return false end
+    local ok, res = pcall(ds.push_pixels_addr_async, addr, size, w, h)
+    return ok and res and true or false
+end
+
+function bridge.copy_done()
+    if not ds or not ds.copy_done then return true end
+    local ok, res = pcall(ds.copy_done)
+    return (not ok) or res and true or false
+end
+
+function bridge.copy_wait()
+    if ds and ds.copy_wait then pcall(ds.copy_wait) end
+end
+
 function bridge.push_pixels_addr(addr, size, w, h)
     if not ds or not ds.push_pixels_addr then return false end
     local ok, res = pcall(ds.push_pixels_addr, addr, size, w, h)

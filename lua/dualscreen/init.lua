@@ -1222,6 +1222,24 @@ local function use_async()
     return settings.async_copy() and bridge.has_push_addr() and not asyncread.failed
 end
 
+-- The native copy worker (dsbridge.push_pixels_addr_async): the big memcpy
+-- leaves the LOVE thread. Nil when the native side predates it.
+local worker_api = nil
+local function async_worker()
+    if worker_api == nil then
+        worker_api = bridge.has_async_copy() and {
+            push_async = function(addr, size, w, h)
+                local ok = bridge.push_pixels_addr_async(addr, size, w, h)
+                if ok then perf.note_panel_push() end
+                return ok
+            end,
+            done = bridge.copy_done,
+            wait = bridge.copy_wait,
+        } or false
+    end
+    return worker_api or nil
+end
+
 local function push_addr(addr, size, w, h)
     local ok = bridge.push_pixels_addr(addr, size, w, h)
     if ok then perf.note_panel_push() end
@@ -1232,7 +1250,7 @@ function DS.panel_readback()
     if not DS.companion_present or DS.panel_w == 0 then return end
     if use_async() then
         local t = love.timer.getTime()
-        asyncread.poll(push_addr)
+        asyncread.poll(push_addr, async_worker())
         perf.add_time("readback", love.timer.getTime() - t)
         return
     end

@@ -125,13 +125,44 @@ local function load_gl()
     return true
 end
 
+-- A buffer whose mapped memory the native worker is still copying out of
+-- (dsbridge.push_pixels_addr_async). It stays MAPPED until the worker says
+-- done; only then is it unmapped and its fence released.
+local inflight = nil
+local W = nil   -- { push_async, done, wait } from the caller, or nil
+
 -- Ring state.
 local bufs = {}     -- [i] = { id, size, fence (cdata or nil), w, h, seq }
 local seq = 0
 local int1 = ok_ffi and ffi.new("int[1]") or nil
 local uint1 = ok_ffi and ffi.new("unsigned int[1]") or nil
 
+local function finish_inflight(block)
+    if not inflight then return true end
+    if not W or (not block and not W.done()) then return false end
+    if block and W.wait then W.wait() end
+    gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, inflight.id)
+    gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER)
+    gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
+    local done_seq = inflight.seq
+    for i = 1, NBUF do
+        local b = bufs[i]
+        if b and b.fence and b.done and b.seq <= done_seq then
+            gl.glDeleteSync(b.fence)
+            b.fence, b.done = nil, nil
+        end
+    end
+    inflight = nil
+    return true
+end
+
 local function ensure_buffers(size)
+    for i = 1, NBUF do
+        local bb = bufs[i]
+        if bb and bb.size ~= 0 and bb.size ~= size and inflight then
+            finish_inflight(true)   -- a resize must not respecify a mapped buffer
+        end
+    end
     for i = 1, NBUF do
         local b = bufs[i]
         if not b then
@@ -198,13 +229,17 @@ end
 --- Deliver the NEWEST finished copy to `push(ptr_as_number, size, w, h)`,
 --- without blocking; older finished copies are dropped unshown (the newer
 --- one supersedes them). Returns true if something was pushed.
-function A.poll(push)
+function A.poll(push, worker)
     if A.failed or not gl then return false end
+    W = worker
     local ok, res = pcall(function()
+        -- The previous hand-off must be finished before anything else moves.
+        if inflight and not finish_inflight(false) then return false end
+
         local newest = nil
         for i = 1, NBUF do
             local b = bufs[i]
-            if b and b.fence then
+            if b and b.fence and not b.done then
                 local r = gl.glClientWaitSync(b.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0)
                 if r == GL_ALREADY_SIGNALED or r == GL_CONDITION_SATISFIED then
                     b.done = true
@@ -218,16 +253,23 @@ function A.poll(push)
             end
         end
         if not newest then return false end
-        -- Release every finished buffer at or before the newest.
         local pushed = false
         gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, newest.id)
         local size = newest.w * newest.h * 4
         local ptr = gl.glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, size, GL_MAP_READ_BIT)
-        if ptr ~= nil then
-            local addr = tonumber(ffi.cast("uintptr_t", ptr))
-            pushed = push(addr, size, newest.w, newest.h) and true or false
-            gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER)
+        if ptr == nil then
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
+            return false
         end
+        local addr = tonumber(ffi.cast("uintptr_t", ptr))
+        if worker and worker.push_async(addr, size, newest.w, newest.h) then
+            -- Leave it mapped; the worker copies while we carry on.
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
+            inflight = newest
+            return true
+        end
+        pushed = push(addr, size, newest.w, newest.h) and true or false
+        gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER)
         gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
         for i = 1, NBUF do
             local b = bufs[i]
@@ -239,7 +281,10 @@ function A.poll(push)
         return pushed
     end)
     if not ok then
-        pcall(function() gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0) end)
+        pcall(function()
+            if inflight then finish_inflight(true) end
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
+        end)
         fail(res)
         return false
     end

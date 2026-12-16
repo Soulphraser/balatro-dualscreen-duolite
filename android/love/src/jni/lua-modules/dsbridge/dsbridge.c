@@ -34,6 +34,7 @@
 #include <android/log.h>
 #include <string.h>
 #include <stdint.h>
+#include <pthread.h>
 
 #include "SDL_system.h"
 
@@ -334,6 +335,42 @@ static int l_push_pixels_addr(lua_State *L) {
     return push_pixels_common(L, (const void *) (uintptr_t) a);
 }
 
+/* (Re)acquire the shared Java buffer when the panel size changes. LOVE thread
+ * only. Returns 1 when g_frame_buf / g_frame_addr are usable for w x h. */
+static int ensure_shared_buffer(ds_ctx *cp, int w, int h) {
+    ds_ctx c = *cp;
+    if (g_frame_buf != NULL && g_frame_w == w && g_frame_h == h) {
+        return 1;
+    }
+    jmethodID acq = (ds_mid(&c, &s_mid_acquireFrameBufferFromNative, "acquireFrameBufferFromNative", "(II)Ljava/nio/ByteBuffer;"));
+    if (acq == NULL) {
+        (*c.env)->ExceptionClear(c.env);
+        LOGW("dsbridge: acquireFrameBufferFromNative not found");
+        return 0;
+    }
+    jobject buf = (*c.env)->CallStaticObjectMethod(c.env, c.clazz, acq, w, h);
+    if (buf == NULL) {
+        (*c.env)->ExceptionClear(c.env);
+        return 0;
+    }
+    if (g_frame_buf != NULL) {
+        (*c.env)->DeleteGlobalRef(c.env, g_frame_buf);
+    }
+    g_frame_buf = (*c.env)->NewGlobalRef(c.env, buf);
+    (*c.env)->DeleteLocalRef(c.env, buf);
+    g_frame_addr = (*c.env)->GetDirectBufferAddress(c.env, g_frame_buf);
+    g_frame_cap = (*c.env)->GetDirectBufferCapacity(c.env, g_frame_buf);
+    g_frame_w = w;
+    g_frame_h = h;
+    if (g_frame_addr == NULL || g_frame_cap <= 0) {
+        LOGW("dsbridge: shared buffer has no direct address");
+        (*c.env)->DeleteGlobalRef(c.env, g_frame_buf);
+        g_frame_buf = NULL;
+        return 0;
+    }
+    return 1;
+}
+
 static int push_pixels_common(lua_State *L, const void *px) {
     lua_Integer size = luaL_checkinteger(L, 2);
     int w = (int) luaL_checkinteger(L, 3);
@@ -352,40 +389,10 @@ static int push_pixels_common(lua_State *L, const void *px) {
 
     int ok = 0;
 
-    /* (Re)acquire the shared buffer when the panel size changes. */
-    if (g_frame_buf == NULL || g_frame_w != w || g_frame_h != h) {
-        jmethodID acq = (ds_mid(&c, &s_mid_acquireFrameBufferFromNative, "acquireFrameBufferFromNative", "(II)Ljava/nio/ByteBuffer;"));
-        if (acq == NULL) {
-            (*c.env)->ExceptionClear(c.env);
-            LOGW("dsbridge: acquireFrameBufferFromNative not found");
-            ds_ctx_release(&c);
-            lua_pushboolean(L, 0);
-            return 1;
-        }
-        jobject buf = (*c.env)->CallStaticObjectMethod(c.env, c.clazz, acq, w, h);
-        if (buf == NULL) {
-            (*c.env)->ExceptionClear(c.env);
-            ds_ctx_release(&c);
-            lua_pushboolean(L, 0);
-            return 1;
-        }
-        if (g_frame_buf != NULL) {
-            (*c.env)->DeleteGlobalRef(c.env, g_frame_buf);
-        }
-        g_frame_buf = (*c.env)->NewGlobalRef(c.env, buf);
-        (*c.env)->DeleteLocalRef(c.env, buf);
-        g_frame_addr = (*c.env)->GetDirectBufferAddress(c.env, g_frame_buf);
-        g_frame_cap = (*c.env)->GetDirectBufferCapacity(c.env, g_frame_buf);
-        g_frame_w = w;
-        g_frame_h = h;
-        if (g_frame_addr == NULL || g_frame_cap <= 0) {
-            LOGW("dsbridge: shared buffer has no direct address");
-            (*c.env)->DeleteGlobalRef(c.env, g_frame_buf);
-            g_frame_buf = NULL;
-            ds_ctx_release(&c);
-            lua_pushboolean(L, 0);
-            return 1;
-        }
+    if (!ensure_shared_buffer(&c, w, h)) {
+        ds_ctx_release(&c);
+        lua_pushboolean(L, 0);
+        return 1;
     }
 
     {
@@ -409,6 +416,174 @@ static int push_pixels_common(lua_State *L, const void *px) {
     ds_ctx_release(&c);
     lua_pushboolean(L, ok);
     return 1;
+}
+
+
+/*
+ * ASYNC COPY WORKER.
+ *
+ * The device counter showed the lower-screen copy -- reading the mapped GL
+ * pixel-pack buffer into the shared Java buffer, ~2.7 MB at 75% -- costing
+ * ~4.5 ms on every push frame, on the LOVE thread. None of it needs that
+ * thread: the source is a mapped buffer that stays valid until Lua unmaps it,
+ * and the destination is guarded by the Java buffer's monitor. So one worker
+ * thread, attached to the JVM once, does the memcpy + frameReady while LOVE
+ * carries on; Lua (asyncread.lua) keeps the PBO mapped until copy_done().
+ *
+ * One job at a time: a push offered while the worker is busy is refused, and
+ * Lua keeps that frame for the next poll instead of blocking.
+ */
+static pthread_mutex_t g_wk_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_wk_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_wk_done_cv = PTHREAD_COND_INITIALIZER;
+static int        g_wk_started = 0;
+static int        g_wk_busy = 0;      /* job accepted, not finished */
+static int        g_wk_pending = 0;   /* job waiting to be picked up */
+static const void *g_wk_src = NULL;
+static size_t     g_wk_n = 0;
+static int        g_wk_w = 0, g_wk_h = 0;
+static JavaVM    *g_vm = NULL;
+static jclass     g_wk_clazz = NULL;  /* GlobalRef: the activity class */
+
+static void *copy_worker(void *arg) {
+    (void) arg;
+    JNIEnv *env = NULL;
+    if (g_vm == NULL || (*g_vm)->AttachCurrentThread(g_vm, (void *) &env, NULL) != 0 || env == NULL) {
+        LOGW("dsbridge: copy worker could not attach to the JVM");
+        pthread_mutex_lock(&g_wk_mu);
+        g_wk_started = -1;
+        g_wk_busy = 0;
+        pthread_cond_broadcast(&g_wk_done_cv);
+        pthread_mutex_unlock(&g_wk_mu);
+        return NULL;
+    }
+    for (;;) {
+        pthread_mutex_lock(&g_wk_mu);
+        while (!g_wk_pending) {
+            pthread_cond_wait(&g_wk_cv, &g_wk_mu);
+        }
+        const void *src = g_wk_src;
+        size_t n = g_wk_n;
+        int w = g_wk_w, h = g_wk_h;
+        jobject buf = g_frame_buf;      /* GlobalRef; replaced only while idle */
+        void *dst = g_frame_addr;
+        g_wk_pending = 0;
+        pthread_mutex_unlock(&g_wk_mu);
+
+        if (buf != NULL && dst != NULL && src != NULL
+                && (*env)->MonitorEnter(env, buf) == 0) {
+            memcpy(dst, src, n);
+            (*env)->MonitorExit(env, buf);
+            if (g_wk_clazz != NULL && s_mid_frameReadyFromNative != NULL) {
+                (*env)->CallStaticVoidMethod(env, g_wk_clazz, s_mid_frameReadyFromNative, w, h);
+            }
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+        }
+
+        pthread_mutex_lock(&g_wk_mu);
+        g_wk_busy = 0;
+        pthread_cond_broadcast(&g_wk_done_cv);
+        pthread_mutex_unlock(&g_wk_mu);
+    }
+    return NULL;
+}
+
+/*
+ * dsbridge.push_pixels_addr_async(address, size, w, h) -> boolean
+ *
+ * Hand the copy to the worker. True = accepted: the memory at `address` must
+ * stay valid until copy_done() returns true. False = worker busy or
+ * unavailable; nothing was taken.
+ */
+static int l_push_pixels_addr_async(lua_State *L) {
+    lua_Number a = luaL_checknumber(L, 1);
+    lua_Integer size = luaL_checkinteger(L, 2);
+    int w = (int) luaL_checkinteger(L, 3);
+    int h = (int) luaL_checkinteger(L, 4);
+    const void *px = (const void *) (uintptr_t) a;
+    if (px == NULL || size <= 0 || w <= 0 || h <= 0 || g_wk_started < 0) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    pthread_mutex_lock(&g_wk_mu);
+    int busy = g_wk_busy;
+    pthread_mutex_unlock(&g_wk_mu);
+    if (busy) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    ds_ctx c;
+    if (!ds_ctx_acquire(&c)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    /* Worker idle, so swapping the shared buffer here is safe. */
+    if (!ensure_shared_buffer(&c, w, h)
+            || ds_mid(&c, &s_mid_frameReadyFromNative, "frameReadyFromNative", "(II)V") == NULL) {
+        ds_ctx_release(&c);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    if (!g_wk_started) {
+        if (g_vm == NULL) {
+            (*c.env)->GetJavaVM(c.env, &g_vm);
+        }
+        if (g_wk_clazz == NULL) {
+            g_wk_clazz = (jclass) (*c.env)->NewGlobalRef(c.env, c.clazz);
+        }
+        pthread_t t;
+        if (g_vm == NULL || g_wk_clazz == NULL
+                || pthread_create(&t, NULL, copy_worker, NULL) != 0) {
+            g_wk_started = -1;
+            ds_ctx_release(&c);
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+        pthread_detach(t);
+        g_wk_started = 1;
+        LOGI("dsbridge: async copy worker started");
+    }
+    ds_ctx_release(&c);
+
+    size_t n = (size_t) size;
+    if ((jlong) n > g_frame_cap) n = (size_t) g_frame_cap;
+
+    pthread_mutex_lock(&g_wk_mu);
+    g_wk_src = px;
+    g_wk_n = n;
+    g_wk_w = w;
+    g_wk_h = h;
+    g_wk_busy = 1;
+    g_wk_pending = 1;
+    pthread_cond_signal(&g_wk_cv);
+    pthread_mutex_unlock(&g_wk_mu);
+
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+/* dsbridge.copy_done() -> boolean: the last accepted async copy finished. */
+static int l_copy_done(lua_State *L) {
+    pthread_mutex_lock(&g_wk_mu);
+    int busy = g_wk_busy;
+    pthread_mutex_unlock(&g_wk_mu);
+    lua_pushboolean(L, !busy);
+    return 1;
+}
+
+/* dsbridge.copy_wait(): block until the worker is idle (shutdown/fallback). */
+static int l_copy_wait(lua_State *L) {
+    (void) L;
+    pthread_mutex_lock(&g_wk_mu);
+    while (g_wk_busy) {
+        pthread_cond_wait(&g_wk_done_cv, &g_wk_mu);
+    }
+    pthread_mutex_unlock(&g_wk_mu);
+    return 0;
 }
 
 /* dsbridge.panel_size() -> "WxH" | nil */
@@ -583,6 +758,9 @@ static int l_perf_hint(lua_State *L) {
 
 static const luaL_Reg dsbridge_lib[] = {
     { "push_pixels_addr", l_push_pixels_addr },
+    { "push_pixels_addr_async", l_push_pixels_addr_async },
+    { "copy_done", l_copy_done },
+    { "copy_wait", l_copy_wait },
     { "perf_hint", l_perf_hint },
     { "panel_stats", l_panel_stats },
     { "leds_available", l_leds_available },
