@@ -60,6 +60,16 @@ typedef struct {
     jclass  clazz;
 } ds_ctx;
 
+/*
+ * The activity CLASS, resolved once and kept as a GlobalRef. Every call this
+ * bridge makes is a static method on it, so the per-call SDL_AndroidGetActivity
+ * (itself a Java call into SDLActivity.getContext) + GetObjectClass + two
+ * DeleteLocalRefs that used to open every bridge call bought nothing -- and
+ * the bridge is called several times a frame (pad state, event poll, snapshot,
+ * perf hint, counter stats). The class lives as long as the process.
+ */
+static jclass g_ds_clazz = NULL;
+
 static int ds_ctx_acquire(ds_ctx *c) {
     c->env = NULL;
     c->activity = NULL;
@@ -69,21 +79,26 @@ static int ds_ctx_acquire(ds_ctx *c) {
     if (c->env == NULL) {
         return 0;
     }
-
-    c->activity = (jobject) SDL_AndroidGetActivity();
-    if (c->activity == NULL) {
-        LOGW("dsbridge: SDL activity unavailable");
-        return 0;
+    if (g_ds_clazz == NULL) {
+        jobject act = (jobject) SDL_AndroidGetActivity();
+        if (act == NULL) {
+            LOGW("dsbridge: SDL activity unavailable");
+            return 0;
+        }
+        jclass local = (*c->env)->GetObjectClass(c->env, act);
+        (*c->env)->DeleteLocalRef(c->env, act);
+        if (local == NULL) {
+            (*c->env)->ExceptionClear(c->env);
+            LOGW("dsbridge: activity class unavailable");
+            return 0;
+        }
+        g_ds_clazz = (jclass) (*c->env)->NewGlobalRef(c->env, local);
+        (*c->env)->DeleteLocalRef(c->env, local);
+        if (g_ds_clazz == NULL) {
+            return 0;
+        }
     }
-
-    c->clazz = (*c->env)->GetObjectClass(c->env, c->activity);
-    if (c->clazz == NULL) {
-        (*c->env)->ExceptionClear(c->env);
-        (*c->env)->DeleteLocalRef(c->env, c->activity);
-        c->activity = NULL;
-        LOGW("dsbridge: activity class unavailable");
-        return 0;
-    }
+    c->clazz = g_ds_clazz;
     return 1;
 }
 
@@ -96,14 +111,8 @@ static void ds_ctx_release(ds_ctx *c) {
         (*c->env)->ExceptionDescribe(c->env);
         (*c->env)->ExceptionClear(c->env);
     }
-    if (c->clazz != NULL) {
-        (*c->env)->DeleteLocalRef(c->env, c->clazz);
-        c->clazz = NULL;
-    }
-    if (c->activity != NULL) {
-        (*c->env)->DeleteLocalRef(c->env, c->activity);
-        c->activity = NULL;
-    }
+    /* c->clazz is the cached GlobalRef: never deleted here. */
+    c->clazz = NULL;
 }
 
 /*
@@ -533,7 +542,7 @@ static int l_push_pixels_addr_async(lua_State *L) {
             (*c.env)->GetJavaVM(c.env, &g_vm);
         }
         if (g_wk_clazz == NULL) {
-            g_wk_clazz = (jclass) (*c.env)->NewGlobalRef(c.env, c.clazz);
+            g_wk_clazz = g_ds_clazz;   /* already a GlobalRef */
         }
         pthread_t t;
         if (g_vm == NULL || g_wk_clazz == NULL

@@ -62,12 +62,13 @@ perf.last_cost = 0        -- seconds of CPU work in the last update+draw
 local win = {
     t0 = 0, last = 0, n = 0, sum = 0, max = 0, drops = 0,
     cost = 0, present = 0, present_n = 0, gc = 0, pushes = 0,
-    update = 0, draw = 0, lower = 0, readback = 0,
+    update = 0, draw = 0, lower = 0, readback = 0, tick = 0, counter = 0,
 }
 perf.stats = {
     fps = 0, avg_ms = 0, max_ms = 0, drops = 0, cpu_ms = 0,
     present_ms = 0, gc_ms = 0, panel_sent = 0, heap_mb = 0,
     update_ms = 0, draw_ms = 0, lower_ms = 0, readback_ms = 0,
+    mod_ms = 0, counter_ms = 0, other_ms = 0,
 }
 
 --- Accumulate time for one phase of the frame (update / draw / lower /
@@ -94,6 +95,12 @@ local function publish(now)
         st.draw_ms     = win.draw / win.n * 1000
         st.lower_ms    = win.lower / win.n * 1000
         st.readback_ms = win.readback / win.n * 1000
+        -- The mod's own per-frame work: all of love.update except vanilla's.
+        st.mod_ms      = math.max(0, (win.tick - win.update) / win.n * 1000)
+        st.counter_ms  = win.counter / win.n * 1000
+        -- Whatever the lines above do not cover (driver stalls, clear, LEDs).
+        st.other_ms    = math.max(0, st.cpu_ms - st.update_ms - st.mod_ms
+                                     - st.draw_ms - st.lower_ms - st.readback_ms)
     end
     st.present_ms = win.present_n > 0 and (win.present / win.present_n * 1000) or 0
     st.heap_mb = collectgarbage("count") / 1024
@@ -110,6 +117,7 @@ local function publish(now)
     win.t0, win.n, win.sum, win.max, win.drops = now, 0, 0, 0, 0
     win.cost, win.present, win.present_n, win.gc, win.pushes = 0, 0, 0, 0, 0
     win.update, win.draw, win.lower, win.readback = 0, 0, 0, 0
+    win.tick, win.counter = 0, 0
 end
 
 function perf.frame_begin()
@@ -503,8 +511,9 @@ local function build_counter_text()
     local lines = {
         ("%d FPS   %.1f ms   worst %.1f ms"):format(st.fps + 0.5, st.avg_ms, st.max_ms),
         ("dropped %.0f/s   cpu %.1f ms   gc %.2f ms"):format(st.drops, st.cpu_ms, st.gc_ms),
-        ("update %.1f  top %.1f  lower %.1f  readback %.1f ms")
-            :format(st.update_ms, st.draw_ms, st.lower_ms, st.readback_ms),
+        ("update %.1f  mod %.1f  top %.1f  lower %.1f  readback %.1f  other %.1f ms")
+            :format(st.update_ms, st.mod_ms, st.draw_ms, st.lower_ms,
+                    st.readback_ms, st.other_ms),
         ("pacing %s (present waits %.1f ms)   cpu boost %s   lua jit %s")
             :format(pacing, st.present_ms, perf.hint_live and "on" or "off",
                     perf.jit_state()),
@@ -527,12 +536,19 @@ local function build_counter_text()
     end
     if sysstat.kgsl_pct then gpu = gpu .. ("   driver %d%%"):format(sysstat.kgsl_pct) end
     lines[#lines + 1] = gpu
-    lines[#lines + 1] = ("Lua heap %.0f MB"):format(st.heap_mb)
+    lines[#lines + 1] = ("Lua heap %.0f MB   counter %.1f ms"):format(st.heap_mb, st.counter_ms)
     return table.concat(lines, "\n")
 end
 
+local draw_overlay_inner
 function perf.draw_overlay()
     if not settings.fps_counter() then return end
+    local t = love.timer.getTime()
+    draw_overlay_inner()
+    win.counter = win.counter + (love.timer.getTime() - t)
+end
+
+draw_overlay_inner = function()
     local now = love.timer.getTime()
     if not counter_text or now - counter_at >= 0.5 then
         counter_at = now

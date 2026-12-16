@@ -195,11 +195,18 @@ local function load_queries()
 end
 
 local open = false
+local frame_no = 0
+-- Time one frame in eight. On a tiler, a timer query around the frame can
+-- itself cost a flush; sampled, the reading stays honest without the counter
+-- slowing the game it measures.
+local SAMPLE_EVERY = 8
 
 --- Start of love.draw.
 function S.gpu_begin()
     local t = load_queries()
     if not t then return end
+    frame_no = frame_no + 1
+    if frame_no % SAMPLE_EVERY ~= 0 then return end
     local ok = pcall(function()
         -- Collect every finished query first; never wait for one.
         for i = 1, NQ do

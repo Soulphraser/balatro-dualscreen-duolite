@@ -1442,6 +1442,17 @@ function love.draw()
     end
 end
 
+-- Time the whole tick, so the counter can show the mod's own share of it
+-- (perf "mod" = this minus vanilla's update).
+do
+    local inner_update = love.update
+    function love.update(dt)
+        local t = love.timer.getTime()
+        inner_update(dt)
+        perf.add_time("tick", love.timer.getTime() - t)
+    end
+end
+
 DS.log("overlay loaded, version " .. DS.VERSION)
 
 return DS
