@@ -1413,7 +1413,13 @@ function love.draw()
     local timing = settings.fps_counter()
     if timing then pcall(perf.sysstat.gpu_begin) end
 
-    love.graphics.clear(0, 0, 0, 1)
+    -- The clear is DEFERRED to the moment the frame first touches the
+    -- backbuffer (perf.lua, the CRT setShader hook): on Android the first
+    -- draw to the backbuffer is where the driver waits for the compositor to
+    -- hand back a free buffer, and doing it here put that whole wait in front
+    -- of the frame's work instead of overlapping it. Everything before
+    -- Game:draw's final pass draws to G.CANVAS or the panel canvases.
+    perf.request_clear()
 
     pcall(DS.panel_readback)
 
@@ -1421,6 +1427,10 @@ function love.draw()
     if orig_draw then
         orig_draw()
     end
+    -- Vanilla took a path that never reached the CRT hook: clear now, as
+    -- before, and composite nothing over it (the frame is already drawn, so
+    -- this only happens when vanilla drew nothing to the backbuffer).
+    perf.flush_clear(false)
     perf.add_time("draw", love.timer.getTime() - t_draw)
 
     -- The frame is in G.CANVAS now: the one moment it is complete and has not

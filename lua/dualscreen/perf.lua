@@ -68,7 +68,7 @@ perf.stats = {
     fps = 0, avg_ms = 0, max_ms = 0, drops = 0, cpu_ms = 0,
     present_ms = 0, gc_ms = 0, panel_sent = 0, heap_mb = 0,
     update_ms = 0, draw_ms = 0, lower_ms = 0, readback_ms = 0,
-    mod_ms = 0, counter_ms = 0, other_ms = 0,
+    mod_ms = 0, counter_ms = 0, other_ms = 0, wait_ms = 0,
 }
 
 --- Accumulate time for one phase of the frame (update / draw / lower /
@@ -98,6 +98,7 @@ local function publish(now)
         -- The mod's own per-frame work: all of love.update except vanilla's.
         st.mod_ms      = math.max(0, (win.tick - win.update) / win.n * 1000)
         st.counter_ms  = win.counter / win.n * 1000
+        st.wait_ms     = (win.wait or 0) / win.n * 1000
         -- Whatever the lines above do not cover (driver stalls, clear, LEDs).
         st.other_ms    = math.max(0, st.cpu_ms - st.update_ms - st.mod_ms
                                      - st.draw_ms - st.lower_ms - st.readback_ms)
@@ -117,7 +118,7 @@ local function publish(now)
     win.t0, win.n, win.sum, win.max, win.drops = now, 0, 0, 0, 0
     win.cost, win.present, win.present_n, win.gc, win.pushes = 0, 0, 0, 0, 0
     win.update, win.draw, win.lower, win.readback = 0, 0, 0, 0
-    win.tick, win.counter = 0, 0
+    win.tick, win.counter, win.wait = 0, 0, 0
 end
 
 function perf.frame_begin()
@@ -514,8 +515,8 @@ local function build_counter_text()
         ("update %.1f  mod %.1f  top %.1f  lower %.1f  readback %.1f  other %.1f ms")
             :format(st.update_ms, st.mod_ms, st.draw_ms, st.lower_ms,
                     st.readback_ms, st.other_ms),
-        ("pacing %s (present waits %.1f ms)   cpu boost %s   lua jit %s")
-            :format(pacing, st.present_ms, perf.hint_live and "on" or "off",
+        ("pacing %s (present %.1f ms, screen wait %.1f ms)   cpu boost %s   lua jit %s")
+            :format(pacing, st.present_ms, st.wait_ms, perf.hint_live and "on" or "off",
                     perf.jit_state()),
     }
     if DS and DS.companion_present then
@@ -730,9 +731,27 @@ function perf.send_light_crt(c, lines)
     return sh
 end
 
+--- Deferred backbuffer clear (see love.draw in init.lua).
+local clear_pending = false
+function perf.request_clear() clear_pending = true end
+--- `now`: clear immediately (true) or only drop the request (false).
+function perf.flush_clear(now)
+    if not clear_pending then return end
+    clear_pending = false
+    if now then
+        local t = love.timer.getTime()
+        love.graphics.clear(0, 0, 0, 1)
+        win.wait = (win.wait or 0) + (love.timer.getTime() - t)
+    end
+end
+
 local function install_main_crt_switch()
     local orig_set = love.graphics.setShader
     love.graphics.setShader = function(sh, ...)
+        -- The first backbuffer draw of the frame: Game:draw's final pass.
+        if clear_pending and love.graphics.getCanvas() == nil then
+            perf.flush_clear(true)
+        end
         if sh ~= nil and (sh == perf.crt_full or sh == perf.crt_lite
                 or (G and G.SHADERS and sh == G.SHADERS.CRT))
            and love.graphics.getCanvas() == nil then

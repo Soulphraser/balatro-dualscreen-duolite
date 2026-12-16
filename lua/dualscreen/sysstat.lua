@@ -214,14 +214,30 @@ function S.gpu_begin()
                 t.GetQueryObjectuiv(ids[i], GL_QUERY_RESULT_AVAILABLE, u1)
                 if u1[0] ~= 0 then
                     t.GetQueryObjectui64v(ids[i], GL_QUERY_RESULT, u64)
-                    acc_ns = acc_ns + tonumber(u64[0])
-                    acc_n = acc_n + 1
+                    local ns = tonumber(u64[0])
+                    -- A GPU clock change ("disjoint") makes a reading
+                    -- garbage -- one came back as 1418 ms. Keep only
+                    -- plausible ones.
+                    if ns > 0 and ns < 100e6 then
+                        acc_ns = acc_ns + ns
+                        acc_n = acc_n + 1
+                    end
                     state[i] = false
                 end
             end
         end
         if t.GetIntegerv then
             t.GetIntegerv(GL_GPU_DISJOINT, i1)   -- reading clears the flag
+            if i1[0] ~= 0 then
+                -- Disjoint since the last check: in-flight results are
+                -- unreliable. Drop them.
+                for k = 1, NQ do
+                    if state[k] then
+                        t.GetQueryObjectuiv(ids[k], GL_QUERY_RESULT_AVAILABLE, u1)
+                        if u1[0] ~= 0 then state[k] = false end
+                    end
+                end
+            end
         end
         slot = slot % NQ + 1
         if state[slot] then return end           -- still pending: skip a frame
