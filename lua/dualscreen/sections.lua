@@ -249,6 +249,30 @@ local function overlay_width()
     return w
 end
 
+--- The visible HEIGHT of the open overlay, in tiles, or nil -- measured the
+--- same way as overlay_width (the root's children, backdrops rejected).
+---
+--- Needed because a larger Text size makes dialogs TALLER, not just wider:
+--- at 120% the New Run dialog's Back button fell off the bottom of the 4:3
+--- panel while its width still fitted.
+local function overlay_height()
+    local o = G and G.OVERLAY_MENU
+    local root = type(o) == "table" and o.UIRoot or nil
+    if not root or not root.children then return nil end
+    local th = (G and G.TILE_H) or 11.5
+    local y0, y1
+    for _, c in pairs(root.children) do
+        if type(c) == "table" and c.T and (c.T.h or 0) > 0 and (c.T.h or 0) < th * 1.5 then
+            y0 = math.min(y0 or c.T.y, c.T.y)
+            y1 = math.max(y1 or (c.T.y + c.T.h), c.T.y + c.T.h)
+        end
+    end
+    if not y0 or not y1 then return nil end
+    local h = y1 - y0
+    if h <= 0 or h >= th * 1.5 then return nil end
+    return h
+end
+
 --- Where the optional HUD pieces are anchored: the PANEL's top corners.
 --- Returns left x, top y, and right x, in room-relative tiles.
 ---
@@ -470,6 +494,28 @@ end
 ---
 --- Popups live in G.I.POPUP and are drawn by their own pass (game.lua:2901),
 --- so they do not follow their card's parent either.
+--- Is obj a UIBox pinned to an element of `box`? The "!" new-discovery
+--- badges (common_events.lua set_alerts) are separate ALERT-type UIBoxes whose
+--- role.major is a button INSIDE the menu. Vanilla draws them in their own
+--- pass, so moving the menu to screen 2 left them floating on screen 1.
+local function anchored_to(obj, box)
+    if not box or type(obj) ~= "table" or not obj.role then return false end
+    local m = obj.role.major
+    return m == box or (type(m) == "table" and m.UIBox == box)
+end
+
+--- Draw every live alert badge pinned inside `box`.
+local function draw_alerts_of(ctx, box)
+    if not box or not G then return end
+    if G.collection_alert and anchored_to(G.collection_alert, box) then
+        ctx.draw(G.collection_alert, 0)
+    end
+    for _, v in ipairs((G.ARGS and G.ARGS.set_alerts_alertables) or {}) do
+        local a = G[v.alert_uibox_name]
+        if a and anchored_to(a, box) then ctx.draw(a, 0) end
+    end
+end
+
 local function popup_of(obj, area)
     if not area or not area.cards then return false end
     for _, c in ipairs(area.cards) do
@@ -680,6 +726,7 @@ sections.list = {
         owns = function(obj)
             return obj == G.MAIN_MENU_UI
                 or obj == G.PROFILE_BUTTON
+                or anchored_to(obj, G.MAIN_MENU_UI)
         end,
 
         -- NO REGION: the whole room is framed instead.
@@ -773,6 +820,7 @@ sections.list = {
 
             ctx.draw(m, 0)
             ctx.draw(pb, 0)
+            draw_alerts_of(ctx, m)
         end,
     },
 
@@ -1417,6 +1465,7 @@ sections.list = {
 
         owns = function(obj)
             return obj == G.OVERLAY_MENU
+                or anchored_to(obj, G.OVERLAY_MENU)
         end,
 
         -- MODAL: this section's region wins over whatever it opened on top of,
@@ -1454,6 +1503,17 @@ sections.list = {
             if w > 0 then
                 w = w / OVERLAY_FILL
             end
+            -- The crop is fitted to the panel by WIDTH (render.lua: k = min
+            -- of the two ratios, and the crop is wider than 4:3), so the
+            -- panel shows w * panel_h/panel_w tiles vertically. Widen the
+            -- crop until the dialog's height fits too, with a small margin.
+            local hgt = overlay_height()
+            if hgt then
+                local pw = (DS and DS.panel_w and DS.panel_w > 0) and DS.panel_w or 4
+                local ph = (DS and DS.panel_h and DS.panel_h > 0) and DS.panel_h or 3
+                local need = (hgt / 0.94) * (pw / ph)
+                if need > w then w = need end
+            end
 
             -- Fall back to the fixed zoom when the measurement is not usable --
             -- and clamp at both ends, so a bad reading can only ever give the
@@ -1468,6 +1528,7 @@ sections.list = {
 
         draw = function(ctx)
             ctx.draw(G.OVERLAY_MENU, 0)
+            draw_alerts_of(ctx, G.OVERLAY_MENU)
         end,
     },
 

@@ -69,6 +69,13 @@ function settings.enabled()
     if G.SETTINGS.dualscreen_fps_counter == nil then
         G.SETTINGS.dualscreen_fps_counter = false
     end
+    if G.SETTINGS.dualscreen_bg_quality == nil then
+        -- Carry an older "Fast background: off" over as "Original".
+        G.SETTINGS.dualscreen_bg_quality = (G.SETTINGS.dualscreen_fast_bg == false) and 1 or 2
+    end
+    if G.SETTINGS.dualscreen_crt_style == nil then
+        G.SETTINGS.dualscreen_crt_style = 2       -- Light
+    end
     if G.SETTINGS.dualscreen_panel_hz == nil then
         G.SETTINGS.dualscreen_panel_hz = 1        -- 60 Hz
     end
@@ -146,9 +153,38 @@ function settings.async_copy()
     return not (G and G.SETTINGS and G.SETTINGS.dualscreen_async_copy == false)
 end
 
+--- Background quality. 1 = Original (vanilla shader at full resolution),
+--- 2 = Full (rendered at its own block size -- looks identical, much cheaper),
+--- 3/4/5 = progressively lower resolution / half-rate animation.
+--- { resolution divisor, animate at 30 fps }
+settings.BG_QUALITY = {
+    { 1, false }, { 1, false }, { 2, false }, { 2, true }, { 4, true },
+}
+settings.BG_QUALITY_LABELS = { "Original", "Full", "Half", "Half, 30fps", "Low, 30fps" }
+
+local function bg_q()
+    local q = G and G.SETTINGS and G.SETTINGS.dualscreen_bg_quality
+    if type(q) ~= "number" or not settings.BG_QUALITY[q] then
+        return (G and G.SETTINGS and G.SETTINGS.dualscreen_fast_bg == false) and 1 or 2
+    end
+    return q
+end
+
 --- Render the swirl background at its own block resolution and upscale it.
 function settings.fast_bg()
-    return not (G and G.SETTINGS and G.SETTINGS.dualscreen_fast_bg == false)
+    return bg_q() ~= 1
+end
+
+--- Extra background resolution divisor and half-rate flag.
+function settings.bg_params()
+    local p = settings.BG_QUALITY[bg_q()]
+    return p[1], p[2]
+end
+
+--- CRT look: 1 = the game's own shader, 2 = the light one (perf.lua).
+settings.CRT_STYLE_LABELS = { "Original", "Light" }
+function settings.crt_light()
+    return not (G and G.SETTINGS and G.SETTINGS.dualscreen_crt_style == 1)
 end
 
 --- Internal render scale of the lower panel (1.0 = native panel pixels).
@@ -402,6 +438,15 @@ function settings.install()
         G.SETTINGS.dualscreen_text_scale = args.to_key
         settings.on_change()
     end
+    G.FUNCS.dualscreen_cycle_bg_quality = function(args)
+        G.SETTINGS.dualscreen_bg_quality = args.to_key
+        G.SETTINGS.dualscreen_fast_bg = args.to_key ~= 1
+        settings.on_change()
+    end
+    G.FUNCS.dualscreen_cycle_crt_style = function(args)
+        G.SETTINGS.dualscreen_crt_style = args.to_key
+        settings.on_change()
+    end
     G.FUNCS.dualscreen_cycle_panel_hz = function(args)
         G.SETTINGS.dualscreen_panel_hz = args.to_key
         settings.on_change()
@@ -532,11 +577,12 @@ function settings.install()
                     ref_value = "dualscreen_async_copy",
                     callback = settings.on_change,
                 }),
-                create_toggle({
-                    label = "Fast background",
-                    ref_table = G.SETTINGS,
-                    ref_value = "dualscreen_fast_bg",
-                    callback = settings.on_change,
+                big_cycle({
+                    w = 3.2, scale = 0.62,
+                    label = "CRT style",
+                    options = settings.CRT_STYLE_LABELS,
+                    current_option = G.SETTINGS.dualscreen_crt_style or 2,
+                    opt_callback = "dualscreen_cycle_crt_style",
                 }),
                 big_cycle({
                     w = 3.2, scale = 0.62,
@@ -563,6 +609,13 @@ function settings.install()
                     options = settings.TEXT_SCALE_LABELS,
                     current_option = G.SETTINGS.dualscreen_text_scale or 1,
                     opt_callback = "dualscreen_cycle_text_scale",
+                }),
+                big_cycle({
+                    w = 3.2, scale = 0.62,
+                    label = "Background quality",
+                    options = settings.BG_QUALITY_LABELS,
+                    current_option = bg_q(),
+                    opt_callback = "dualscreen_cycle_bg_quality",
                 }),
                 big_cycle({
                     w = 3.2, scale = 0.62,

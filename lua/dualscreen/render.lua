@@ -66,6 +66,8 @@ function render.release_crt()
     end
 end
 
+local function settings_mod() return require("dualscreen.settings") end
+
 --- Apply the game's own CRT shader to the panel canvas, mirroring the uniform
 --- block Game:draw sends for the top screen (game.lua:2940-2951), including
 --- its curious crt*0.3 pre-scale. Returns the CRT'd canvas, or nil when the
@@ -124,6 +126,13 @@ function render.apply_crt(canvas, w, h, slot)
     shader:send("mouse_screen_pos", { w / 2, h / 2 })
     shader:send("screen_scale", G.TILESCALE * G.TILESIZE)
     shader:send("hovering", 1)
+
+    -- Light CRT style: same uniforms (the subset it uses), a fraction of the
+    -- per-pixel cost on this 1280x960-class panel.
+    local perf = DS.perf
+    if perf and settings_mod().crt_light() and perf.crt_light then
+        shader = perf.send_light_crt(c, h * 0.75) or shader
+    end
 
     love.graphics.setCanvas(out)
     love.graphics.clear(0, 0, 0, 1)

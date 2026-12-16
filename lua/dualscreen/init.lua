@@ -42,6 +42,7 @@ local led      = require("dualscreen.led")
 local hud      = require("dualscreen.hud")
 local perf     = require("dualscreen.perf")
 local asyncread = require("dualscreen.asyncread")
+DS.perf = perf
 
 DS.settings = settings
 pcall(settings.install)

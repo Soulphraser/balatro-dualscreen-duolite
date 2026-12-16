@@ -236,7 +236,7 @@ local function small_for(target, f)
     local tw, th = target:getDimensions()
     local dpi = target:getDPIScale() / f
     if e and e.tw == tw and e.th == th and math.abs(e.dpi - dpi) < 1e-4 then
-        return e.c
+        return e.c, e
     end
     if e and e.c then e.c:release() end
     local ok, c = pcall(love.graphics.newCanvas, tw, th, { dpiscale = dpi })
@@ -245,8 +245,9 @@ local function small_for(target, f)
         return nil
     end
     c:setFilter("nearest", "nearest")
-    small_cache[target] = { c = c, tw = tw, th = th, dpi = dpi }
-    return c
+    e = { c = c, tw = tw, th = th, dpi = dpi, t = -1 }
+    small_cache[target] = e
+    return c, e
 end
 
 local function fast_bg_eligible(sprite)
@@ -272,14 +273,34 @@ local function install_fast_bg()
         local pw, ph = target:getPixelDimensions()
         -- f = the shader's block size in target pixels. Below ~1.5 there is
         -- nothing to save (the 0.75x panel is ~1.7; skip it there).
-        local f = math.sqrt(pw * pw + ph * ph) / BLOCK_FAC
+        -- Background quality (settings.bg_params): k divides the resolution
+        -- further -- the swirl's blocks get k times chunkier -- and the
+        -- half-rate modes re-render it at most ~30 times a second, reusing
+        -- the last picture in between (it is a slow drift; at 30 fps it
+        -- still moves smoothly). k > 1 also takes the 75% lower panel, which
+        -- the block-size test alone leaves on the full-cost shader.
+        local k, half_rate = settings.bg_params()
+        local f = math.sqrt(pw * pw + ph * ph) / BLOCK_FAC * k
         if f < 1.5 then
             return orig_draw(self, ...)
         end
-        local small = small_for(target, f)
+        local small, entry = small_for(target, f)
         if not small then
             return orig_draw(self, ...)
         end
+        local now = love.timer.getTime()
+        if half_rate and entry and now - entry.t < 0.030 and entry.t >= 0 then
+            love.graphics.push()
+            love.graphics.origin()
+            local prev_shader = love.graphics.getShader()
+            love.graphics.setShader()
+            love.graphics.setColor(1, 1, 1, 1)
+            love.graphics.draw(small, 0, 0)
+            love.graphics.setShader(prev_shader)
+            love.graphics.pop()
+            return
+        end
+        if entry then entry.t = now end
 
         -- Same unit dimensions as the target, so the transform stack the
         -- caller built (translate_container, the panel's zoom) applies
@@ -364,7 +385,47 @@ vec4 effect(vec4 color, Image tex, vec2 tc, vec2 pc)
 }
 ]])
             end)
+            -- LIGHT CRT: the look of resources/shaders/CRT.fs at a fraction of
+            -- the cost. Kept: the barrel bulge, the soft black edge, the
+            -- scanlines, the darkening/contrast curve. Dropped: chromatic
+            -- aberration (2 extra reads), noise (invisible at 0.1%), glitch
+            -- branches (never on), the 49-read bloom, and the per-pixel
+            -- horizontal phosphor mask (6 trig calls -> 1). One texture read
+            -- and one cosine per pixel.
+            pcall(function()
+                perf.crt_light = orig_new([[
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+#define HP highp
+#else
+#define HP mediump
+#endif
+extern HP vec2 distortion_fac;
+extern HP vec2 scale_fac;
+extern HP float feather_fac;
+extern HP float crt_intensity;
+extern HP float scanlines;
+vec4 effect(vec4 color, Image tex, vec2 tc_in, vec2 pc)
+{
+    HP vec2 tc = tc_in * 2.0 - vec2(1.0);
+    tc *= scale_fac;
+    tc += (tc.yx * tc.yx) * tc * (distortion_fac - 1.0);
+    HP float mask = (1.0 - smoothstep(1.0 - feather_fac, 1.0, abs(tc.x) - 0.01))
+                  * (1.0 - smoothstep(1.0 - feather_fac, 1.0, abs(tc.y) - 0.01));
+    tc = (tc + vec2(1.0)) * 0.5;
+    vec3 c = Texel(tex, tc).rgb;
+    float amt = max(0.0, crt_intensity / 0.048);
+    vec3 rgb = c * (1.0 - crt_intensity);
+    float scan = clamp(-0.3 + 2.0 * cos(tc.y * scanlines) - 0.4, -1.0, 2.0);
+    rgb += c * scan * crt_intensity;
+    rgb -= vec3(0.55);
+    rgb *= 1.14 + amt * 0.012;
+    rgb += vec3(0.5);
+    return vec4(rgb, 1.0) * mask;
+}
+]])
+            end)
             DS.log("perf: CRT variants lite=" .. tostring(perf.crt_lite ~= nil)
+                   .. " light=" .. tostring(perf.crt_light ~= nil)
                    .. " plain=" .. tostring(perf.crt_plain ~= nil))
         end
         return sh
@@ -529,7 +590,7 @@ function perf.prewarm_shaders()
             n = n + 1
         end
     end
-    for _, sh in ipairs({ perf.bg_lite, perf.crt_lite, perf.crt_full, perf.crt_plain }) do
+    for _, sh in ipairs({ perf.bg_lite, perf.crt_lite, perf.crt_full, perf.crt_plain, perf.crt_light }) do
         if sh then
             pcall(love.graphics.setShader, sh)
             pcall(love.graphics.rectangle, "fill", 0, 0, 2, 2)
@@ -620,14 +681,37 @@ end
 --- when the toggle is off that one setShader is swapped for the plain
 --- contrast pass. The lower panel's CRT draws into its own canvas, so it is
 --- never caught by this.
+--- Feed the light CRT shader the same numbers the game feeds its own.
+--- `c` is the game's crt setting already pre-scaled by 0.3, as Game:draw and
+--- render.apply_crt both do; `lines` is the scanline frequency.
+function perf.send_light_crt(c, lines)
+    local sh = perf.crt_light
+    if not sh then return nil end
+    pcall(sh.send, sh, "distortion_fac", { 1.0 + 0.07 * c / 100, 1.0 + 0.1 * c / 100 })
+    pcall(sh.send, sh, "scale_fac", { 1.0 - 0.008 * c / 100, 1.0 - 0.008 * c / 100 })
+    pcall(sh.send, sh, "feather_fac", 0.01)
+    pcall(sh.send, sh, "crt_intensity", 0.16 * c / 100)
+    pcall(sh.send, sh, "scanlines", lines)
+    return sh
+end
+
 local function install_main_crt_switch()
     local orig_set = love.graphics.setShader
     love.graphics.setShader = function(sh, ...)
-        if sh ~= nil and perf.crt_plain and not settings.crt_main()
-           and (sh == perf.crt_full or sh == perf.crt_lite
+        if sh ~= nil and (sh == perf.crt_full or sh == perf.crt_lite
                 or (G and G.SHADERS and sh == G.SHADERS.CRT))
            and love.graphics.getCanvas() == nil then
-            return orig_set(perf.crt_plain)
+            if not settings.crt_main() and perf.crt_plain then
+                return orig_set(perf.crt_plain)
+            end
+            if settings.crt_light() and perf.crt_light then
+                -- Game:draw calls setShader while G.SETTINGS.GRAPHICS.crt is
+                -- still its 0.3-scaled value (game.lua:2939-2953).
+                local c = (G.SETTINGS and G.SETTINGS.GRAPHICS and G.SETTINGS.GRAPHICS.crt) or 0
+                local lines = G.CANVAS and (G.CANVAS:getPixelHeight() * 0.75 / (G.CANV_SCALE or 1)) or 810
+                local light = perf.send_light_crt(c, lines)
+                if light then return orig_set(light) end
+            end
         end
         return orig_set(sh, ...)
     end
