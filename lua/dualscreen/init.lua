@@ -1409,6 +1409,10 @@ function love.draw()
     --
     -- One clear per frame makes it defined black. Free on a tile GPU, and at
     -- crt = 0 the mask is 1 everywhere so nothing changes.
+    -- GPU timing for the FPS counter (sysstat.lua): only while it is shown.
+    local timing = settings.fps_counter()
+    if timing then pcall(perf.sysstat.gpu_begin) end
+
     love.graphics.clear(0, 0, 0, 1)
 
     pcall(DS.panel_readback)
@@ -1431,6 +1435,11 @@ function love.draw()
     perf.frame_end()
     -- After frame_end on purpose: the counter measures the game, not itself.
     pcall(perf.draw_overlay)
+    if timing then
+        -- Close the query after LOVE's batched draws are submitted.
+        love.graphics.flushBatch()
+        pcall(perf.sysstat.gpu_end)
+    end
 end
 
 DS.log("overlay loaded, version " .. DS.VERSION)

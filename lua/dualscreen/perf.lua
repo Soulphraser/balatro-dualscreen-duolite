@@ -491,6 +491,11 @@ end
 local counter_font, counter_text, counter_at = nil, nil, -1
 local panel_shown, panel_blit = nil, nil
 
+local sysstat = require("dualscreen.sysstat")
+perf.sysstat = sysstat
+
+local function pct(v) return v and ("%.0f%%"):format(v) or "n/a" end
+
 local function build_counter_text()
     local st = perf.stats
     local pacing = perf.vsync_paced == true and "vsync"
@@ -510,6 +515,18 @@ local function build_counter_text()
         lines[#lines + 1] = ("lower: sent %.0f/s  shown %s/s  blit %s")
                             :format(st.panel_sent, shown, blit)
     end
+    -- CPU / GPU usage (sysstat.lua).
+    lines[#lines + 1] = ("CPU: game thread %s   app %s   max clock %s")
+        :format(pct(sysstat.cpu_thread), pct(sysstat.cpu_app),
+                sysstat.max_mhz and ("%.0f MHz"):format(sysstat.max_mhz) or "n/a")
+    local gpu
+    if sysstat.gpu_ms then
+        gpu = ("GPU: %.1f ms/frame   busy %s"):format(sysstat.gpu_ms, pct(sysstat.gpu_pct))
+    else
+        gpu = "GPU: " .. (sysstat.gpu_available() and "measuring..." or "timer n/a")
+    end
+    if sysstat.kgsl_pct then gpu = gpu .. ("   driver %d%%"):format(sysstat.kgsl_pct) end
+    lines[#lines + 1] = gpu
     lines[#lines + 1] = ("Lua heap %.0f MB"):format(st.heap_mb)
     return table.concat(lines, "\n")
 end
@@ -525,6 +542,8 @@ function perf.draw_overlay()
             end)
             if ok then panel_shown, panel_blit = a, b end
         end
+        pcall(sysstat.sample, now)
+        pcall(sysstat.publish_gpu)
         counter_text = build_counter_text()
     end
     if not counter_font then
