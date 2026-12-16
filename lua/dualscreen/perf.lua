@@ -240,11 +240,15 @@ local BLOCK_FAC = 700
 local small_cache = setmetatable({}, { __mode = "k" })
 local in_fast = false
 
-local function small_for(target, f)
+local function small_for(target, f, soft)
     local e = small_cache[target]
     local tw, th = target:getDimensions()
     local dpi = target:getDPIScale() / f
     if e and e.tw == tw and e.th == th and math.abs(e.dpi - dpi) < 1e-4 then
+        if e.soft ~= soft then
+            e.c:setFilter(soft and "linear" or "nearest", "nearest")
+            e.soft = soft
+        end
         return e.c, e
     end
     if e and e.c then e.c:release() end
@@ -253,8 +257,12 @@ local function small_for(target, f)
         small_cache[target] = nil
         return nil
     end
-    c:setFilter("nearest", "nearest")
-    e = { c = c, tw = tw, th = th, dpi = dpi, t = -1 }
+    -- Whole-number steps keep the shader's crisp square blocks. Medium's
+    -- 1.5x would make nearest-neighbour blocks alternate between one and two
+    -- pixels wide, which reads as shimmer while the swirl moves; a soft
+    -- upscale hides it.
+    c:setFilter(soft and "linear" or "nearest", "nearest")
+    e = { c = c, tw = tw, th = th, dpi = dpi, t = -1, soft = soft }
     small_cache[target] = e
     return c, e
 end
@@ -293,7 +301,7 @@ local function install_fast_bg()
         if f < 1.5 then
             return orig_draw(self, ...)
         end
-        local small, entry = small_for(target, f)
+        local small, entry = small_for(target, f, k ~= math.floor(k))
         if not small then
             return orig_draw(self, ...)
         end

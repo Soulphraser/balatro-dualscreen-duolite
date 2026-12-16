@@ -79,6 +79,12 @@ function settings.enabled()
     if G.SETTINGS.dualscreen_fps_counter == nil then
         G.SETTINGS.dualscreen_fps_counter = false
     end
+    -- The list gained "Medium" between Full and Half; a saved index from the
+    -- 5-step list is carried into the new key so it keeps its meaning.
+    if G.SETTINGS.dualscreen_bg_quality2 == nil and G.SETTINGS.dualscreen_bg_quality ~= nil then
+        G.SETTINGS.dualscreen_bg_quality2 =
+            ({ 1, 2, 4, 5, 6 })[G.SETTINGS.dualscreen_bg_quality] or 2
+    end
     if G.SETTINGS.dualscreen_bg_quality == nil then
         -- Carry an older "Fast background: off" over as "Original".
         G.SETTINGS.dualscreen_bg_quality = (G.SETTINGS.dualscreen_fast_bg == false) and 1 or 2
@@ -171,12 +177,12 @@ end
 --- 3/4/5 = progressively lower resolution / half-rate animation.
 --- { resolution divisor, animate at 30 fps }
 settings.BG_QUALITY = {
-    { 1, false }, { 1, false }, { 2, false }, { 2, true }, { 4, true },
+    { 1, false }, { 1, false }, { 1.5, false }, { 2, false }, { 2, true }, { 4, true },
 }
-settings.BG_QUALITY_LABELS = { "Original", "Full", "Half", "Half, 30fps", "Low, 30fps" }
+settings.BG_QUALITY_LABELS = { "Original", "Full", "Medium", "Half", "Half, 30fps", "Low, 30fps" }
 
 local function bg_q()
-    local q = G and G.SETTINGS and G.SETTINGS.dualscreen_bg_quality
+    local q = G and G.SETTINGS and G.SETTINGS.dualscreen_bg_quality2
     if type(q) ~= "number" or not settings.BG_QUALITY[q] then
         return (G and G.SETTINGS and G.SETTINGS.dualscreen_fast_bg == false) and 1 or 2
     end
@@ -460,7 +466,7 @@ function settings.install()
         settings.on_change()
     end
     G.FUNCS.dualscreen_cycle_bg_quality = function(args)
-        G.SETTINGS.dualscreen_bg_quality = args.to_key
+        G.SETTINGS.dualscreen_bg_quality2 = args.to_key
         G.SETTINGS.dualscreen_fast_bg = args.to_key ~= 1
         settings.on_change()
     end
