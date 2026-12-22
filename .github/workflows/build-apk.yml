@@ -1,9 +1,10 @@
 # Builds the PUBLISHABLE apk: no Balatro inside. The app asks for the
 # player's own copy of the game at first launch (SetupActivity).
 #
-# Every push to main and every manual run uploads the APK as a workflow
-# artifact. Pushing a tag that starts with "v" (v1.1.0, say) also publishes
-# it as a GitHub release.
+# Every build of main publishes the APK to the GitHub release named by
+# RELEASE_TAG below (created on the first build, its APK replaced on later
+# ones). Bump RELEASE_TAG to start a new release. Pushing a "v*" tag
+# publishes to that tag's release instead.
 
 name: Build APK
 
@@ -15,6 +16,9 @@ on:
 
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: v1.0.0-duolite
 
 jobs:
   build:
@@ -53,8 +57,15 @@ jobs:
           path: dist/Balatro-DualScreen-DuoLite.apk
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: Balatro Dual Screen - Duo Lite edition ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || env.RELEASE_TAG }}
+          body: |
+            The APK contains **no Balatro**. On first launch it asks for your own copy
+            (`Balatro.exe` from Steam on Windows, a zipped `Balatro.app`, or a `.love`),
+            builds the game on the device, and starts it. Defaults are tuned for the
+            Retroid Pocket Duo Lite; everything is adjustable in Options > Dual Screen.
           files: dist/Balatro-DualScreen-DuoLite.apk
-          generate_release_notes: true
