@@ -16,10 +16,50 @@ local settings = {}
 
 local DEFAULT = true
 
+--- FIRST RUN ONLY (no dualscreen setting has ever been saved): the defaults
+--- measured best on the Retroid Pocket Duo Lite (Adreno 610, 1080p top,
+--- 1280x960 bottom), so a new install starts at a steady 60 fps with nothing
+--- to configure. Every value stays changeable in Options > Dual Screen, and an
+--- existing install is never touched: it already has dualscreen_enabled.
+---
+--- Measured on device (FPS counter): CPU-bound at ~16.5 ms/frame with the
+--- 1.0 defaults. The biggest single costs the player can trade away cheaply:
+---   * vanilla Shadows -- every sprite drawn twice (Graphics tab);
+---   * lower-screen refresh 60 -> 30 Hz -- halves its render + copy;
+---   * lower resolution 60% -- the hand is pixel art magnified 2-3x on that
+---     panel, so 60% is visually near-identical and the copy shrinks by ~2/3;
+---   * the lower-screen CRT pass, off; the main one kept in the Light style.
+--- Text 120%: the 4:3 panel is small and 100% was reported too small to read.
+function settings.seed_fresh_install()
+    local S = G.SETTINGS
+    S.dualscreen_lite = true
+    S.dualscreen_lua_jit = true
+    S.dualscreen_async_copy = true
+    S.dualscreen_fps60 = true
+    S.dualscreen_crt_main = true
+    S.dualscreen_crt_style = 2          -- Light
+    S.dualscreen_crt = false            -- lower-screen CRT
+    S.dualscreen_top_res2 = 5           -- 75%
+    S.dualscreen_bottom_res2 = 7        -- 60%
+    S.dualscreen_panel_hz = 2           -- 30 Hz
+    S.dualscreen_bg_quality2 = 3        -- Medium
+    S.dualscreen_bg_quality = 3
+    S.dualscreen_fast_bg = true
+    S.dualscreen_text_scale = 3         -- 120%
+    S.dualscreen_fps_counter = false
+    if type(S.GRAPHICS) == "table" then
+        S.GRAPHICS.shadows = "Off"
+    end
+    -- Text size normally applies at the next language load (restart); on a
+    -- first run, apply it now so the first session already reads at 120%.
+    pcall(function() require("dualscreen.perf").apply_text_scale() end)
+end
+
 function settings.enabled()
     if not G or not G.SETTINGS then return DEFAULT end
     if G.SETTINGS.dualscreen_enabled == nil then
         G.SETTINGS.dualscreen_enabled = DEFAULT
+        settings.seed_fresh_install()
     end
     -- Everything defaults ON (decided for the 1.0 release): a fresh install
     -- should show the mod at its best, and every toggle is one tap from off.
