@@ -34,10 +34,14 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
+      # The hosted Ubuntu image ships the Android SDK (ANDROID_HOME) with a
+      # current sdkmanager; use it directly rather than a setup action.
       - name: Install SDK platform, build tools and NDK r25c
-        run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653"
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653"
 
       - name: Build the release APK (no game data)
         run: python3 tools/build.py --release --output dist/Balatro-DualScreen-DuoLite.apk
