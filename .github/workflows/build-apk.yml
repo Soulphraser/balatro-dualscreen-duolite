@@ -1,0 +1,60 @@
+# Builds the PUBLISHABLE apk: no Balatro inside. The app asks for the
+# player's own copy of the game at first launch (SetupActivity).
+#
+# Every push to main and every manual run uploads the APK as a workflow
+# artifact. Pushing a tag that starts with "v" (v1.1.0, say) also publishes
+# it as a GitHub release.
+
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # docs/android-build.md: JDK 17 is a window, not a floor (AGP 8.1.1
+      # needs >= 17, Gradle 8.1 cannot run on >= 20).
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform, build tools and NDK r25c
+        run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653"
+
+      - name: Build the release APK (no game data)
+        run: python3 tools/build.py --release --output dist/Balatro-DualScreen-DuoLite.apk
+
+      # Rule #1, checked on the built APK rather than assumed from source.
+      - name: Check the APK carries no Balatro
+        run: |
+          python3 tools/check_guards.py
+          if unzip -l dist/Balatro-DualScreen-DuoLite.apk | grep -Ei '\.love$|game\.love|resources/textures|localization/'; then
+            echo "Release APK contains game data" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Balatro-DualScreen-DuoLite
+          path: dist/Balatro-DualScreen-DuoLite.apk
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Balatro-DualScreen-DuoLite.apk
+          generate_release_notes: true

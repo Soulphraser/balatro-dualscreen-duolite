@@ -1,12 +1,15 @@
-# Balatro Dual Screen
+# Balatro Dual Screen — Duo Lite edition
 
 Play [Balatro](https://www.playbalatro.com/) across **both screens** of a
-dual-screen Android handheld. Your hand, the Play/Sort/Discard buttons and the
-shop live on the lower touchscreen; the table, jokers and score stay on top.
+dual-screen Android handheld, tuned for the **Retroid Pocket Duo Lite**. Your
+hand, the Play/Sort/Discard buttons and the shop live on the lower
+touchscreen; the table, jokers and score stay on top.
 
-Built and tested on the **AYN Thor**. Nothing in the code is tied to that
-device — the second screen is found through Android's display API, not by model
-name — but that is the only hardware this has been tested on.
+This is a fork of [rosbean/balatro-dualscreen](https://github.com/rosbean/balatro-dualscreen)
+(built for the AYN Thor) with a performance and controls pass for the Duo
+Lite's Snapdragon 665-class chip (Adreno 610). It still finds the second screen
+through Android's display API rather than by model name, so other dual-screen
+devices work too — the Duo Lite is simply what the defaults are tuned for.
 
 > **This mod is free.** If you paid money for it, demand a refund.
 
@@ -35,6 +38,42 @@ name — but that is the only hardware this has been tested on.
 - **Controller and touch** both work throughout.
 - **Single-screen safe** — with the second screen switched off, or on a device
   that has only one, the game behaves exactly like vanilla.
+
+## What this edition adds
+
+Aims for 60 FPS on the Duo Lite out of the box. The defaults on a fresh
+install are the ones measured best on that device; everything can be changed
+in *Options → Settings → Dual Screen*.
+
+- **Asynchronous lower-screen copy.** The lower screen is read back from the
+  GPU through pixel-pack buffers and copied out on a background thread,
+  instead of stalling the game for ~25 ms every frame.
+- **LuaJIT turned on** (love-android disables it on ARM by default).
+- **Cheaper graphics where it does not show:** the swirl background rendered
+  at its own block resolution (*Background quality*: Original / Full /
+  Medium / Half / 30 fps modes), a **Light CRT** filter that mimics the
+  game's for a fraction of the cost, separate CRT switches per screen, and
+  per-screen resolution from 50% to 100%.
+- **Lower screen refresh** at 60 or 30 Hz, and a deferred backbuffer clear
+  that removes a buffer-wait stall on Android.
+- **Built-in FPS counter** with a per-frame breakdown, CPU and GPU usage.
+- **Controls:** the d-pad drives the left stick everywhere; Select, L2 and R2
+  are read by Android keycode (fixing a shifted SDL mapping on the Duo Lite);
+  controller navigation treats the two screens as stacked.
+- **Bigger text** (100–130%) and finger-sized option arrows for the small 4:3
+  screen; menus that are too tall are fitted to the lower screen.
+
+| Default (fresh install) | Value |
+| --- | --- |
+| Upper / lower screen resolution | 75% / 60% |
+| Lower screen refresh | 30 Hz |
+| Background quality | Medium |
+| CRT effect | main screen on (Light style), lower screen off |
+| Text size | 120% |
+| Lite mode, Lua JIT, fast lower-screen copy, 60 FPS cap | on |
+| The game's own Shadows (Graphics tab) | off |
+
+An existing install keeps its own settings when updated.
 
 ## Requirements
 
@@ -88,8 +127,10 @@ Screen → Storage) — note that this also removes in-app saves.
 
 ## Building from source
 
-You do not need to build anything to play — use the Releases tab. To build it
-yourself:
+You do not need to build anything to play — use the Releases tab. Every push
+to `main` also builds the publishable APK on GitHub Actions
+(`.github/workflows/build-apk.yml`); pushing a `v*` tag publishes it as a
+release. To build it yourself:
 
 ```bash
 python3 tools/build.py --balatro /path/to/Balatro.app     # or Balatro.exe
