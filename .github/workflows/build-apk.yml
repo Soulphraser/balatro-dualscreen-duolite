@@ -33,6 +33,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          # Gradle's downloads, reused between runs: fewer requests to Maven
+          # Central, which rate-limits shared CI runners (HTTP 429).
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/**/gradle-wrapper.properties
 
       # The hosted Ubuntu image ships the Android SDK (ANDROID_HOME) with a
       # current sdkmanager; use it directly rather than a setup action.
@@ -43,8 +49,18 @@ jobs:
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" --install "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653"
 
+      # Retried: a dependency download refused with 429 Too Many Requests is
+      # the runner being rate-limited, not a build error.
       - name: Build the release APK (no game data)
-        run: python3 tools/build.py --release --output dist/Balatro-DualScreen-DuoLite.apk
+        run: |
+          for attempt in 1 2 3; do
+            if python3 tools/build.py --release --output dist/Balatro-DualScreen-DuoLite.apk; then
+              exit 0
+            fi
+            echo "Build attempt $attempt failed; retrying in $((attempt * 60)) s"
+            sleep $((attempt * 60))
+          done
+          exit 1
 
       # Rule #1, checked on the built APK rather than assumed from source.
       - name: Check the APK carries no Balatro
